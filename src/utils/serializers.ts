@@ -175,6 +175,7 @@ export const serializeAsset = (input: any) => {
         id: toId(asset),
         name: asset?.name,
         machineCode: asset?.machineCode,
+        legacyTagNumber: asset?.legacyTagNumber || undefined,
         publicId: asset?.publicId,
         serial: asset?.serial ?? asset?.seri,
         type: asset?.type,

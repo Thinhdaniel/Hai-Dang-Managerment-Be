@@ -55,3 +55,30 @@ test('không trả máy thiếu một token bắt buộc', () => {
         false
     );
 });
+
+test('tra số thẻ chính xác, giữ số 0 đầu và cho phép nhiều hồ sơ cùng thẻ', () => {
+    const assets = [
+        { legacyTagNumber: '227', plant: 'CS1' },
+        { legacyTagNumber: '227', plant: 'Phú Sơn' },
+        { legacyTagNumber: '1227' },
+        { legacyTagNumber: '0227' },
+        { serial: '227' },
+    ];
+    assert.deepEqual(
+        assets.filter((asset) => matchesAsset(asset, 'thẻ 227')),
+        assets.slice(0, 2)
+    );
+    assert.deepEqual(
+        assets.filter((asset) => matchesAsset(asset, 'so the treo cu: 0227')),
+        [assets[3]]
+    );
+    assert.deepEqual(
+        assets.filter((asset) => matchesAsset(asset, '227')),
+        [assets[0], assets[1], assets[4]]
+    );
+});
+
+test('mã thẻ có ký tự đặc biệt được tìm theo nghĩa đen', () => {
+    assert.equal(matchesAsset({ legacyTagNumber: 'A.227' }, 'thẻ A.227'), true);
+    assert.equal(matchesAsset({ legacyTagNumber: 'AA227' }, 'thẻ A.227'), false);
+});

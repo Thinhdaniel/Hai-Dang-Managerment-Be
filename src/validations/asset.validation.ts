@@ -6,6 +6,7 @@ export const createAssetSchema = z.object({
     name: zRequiredString('Ten thiet bi'),
     // Để trống -> hệ thống tự sinh mã thông minh theo loại-nhãn-nguồn-STT.
     machineCode: zOptionalString(),
+    legacyTagNumber: z.string().trim().max(64).optional(),
     // Mã viết tắt loại máy do người dùng xác nhận khi loại chưa có mã (để ghi nhớ).
     typeCode: zOptionalString(),
     serial: zOptionalString(),
@@ -30,6 +31,7 @@ export const createAssetSchema = z.object({
 export const updateAssetSchema = z.object({
     name: zOptionalString(),
     machineCode: zOptionalString(),
+    legacyTagNumber: z.string().trim().max(64).optional(),
     serial: zOptionalString(),
     type: zOptionalString(),
     model: zOptionalString(),

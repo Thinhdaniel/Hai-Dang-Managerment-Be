@@ -7,7 +7,7 @@ import { confirmAssetImport, previewAssetImport } from '@/services/asset-import.
 import { ensureTypeCode, generateMachineCode } from '@/services/machine-code.service';
 import { buildPaginatedResponse, getPagination } from '@/utils/pagination';
 import { generateUniqueMachinePublicId } from '@/utils/publicId';
-import { buildAssetSearchConditions } from '@/utils/assetSearch';
+import { buildAssetSearchConditions, getAssetTagSearch } from '@/utils/assetSearch';
 import { serializeAsset, serializeAssetDisposalItem, serializePublicAsset } from '@/utils/serializers';
 import Brand from '@/models/Brand';
 import AssetDisposalItem from '@/models/AssetDisposalItem';
@@ -193,8 +193,30 @@ export const getAllAssets = async (req: Request, res: Response, next: NextFuncti
         .split(',')
         .join(' ');
 
+    const tag = getAssetTagSearch(req.query.search);
     const [assets, total] = await Promise.all([
-        assetRepository.findMany(filter, { sort, skip, limit }),
+        (async () => {
+            if (!tag || tag.explicit) return assetRepository.findMany(filter, { sort, skip, limit });
+
+            const exactFilter = { ...filter, legacyTagNumber: tag.exact };
+            const exactCount = await assetRepository.countDocuments(exactFilter);
+            if (exactCount === 0) return assetRepository.findMany(filter, { sort, skip, limit });
+
+            // Partition before paginating so exact tag matches always precede general search results.
+            const exactLimit = Math.min(limit, Math.max(0, exactCount - skip));
+            const generalFilter = { ...filter, legacyTagNumber: { $not: tag.exact } };
+            const [exactMatches, generalMatches] = await Promise.all([
+                exactLimit > 0 ? assetRepository.findMany(exactFilter, { sort, skip, limit: exactLimit }) : [],
+                exactLimit < limit
+                    ? assetRepository.findMany(generalFilter, {
+                          sort,
+                          skip: Math.max(0, skip - exactCount),
+                          limit: limit - exactLimit,
+                      })
+                    : [],
+            ]);
+            return [...exactMatches, ...generalMatches];
+        })(),
         assetRepository.countDocuments(filter),
     ]);
 

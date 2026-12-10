@@ -14,6 +14,11 @@ const AssetSchema = new mongoose.Schema(
             unique: true,
             trim: true,
         },
+        legacyTagNumber: {
+            type: String,
+            trim: true,
+            maxlength: 64,
+        },
         publicId: {
             type: String,
             unique: true,
