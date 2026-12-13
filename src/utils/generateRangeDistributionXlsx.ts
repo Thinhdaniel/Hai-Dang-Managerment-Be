@@ -1,5 +1,6 @@
 import ExcelJS from 'exceljs';
 import dayjs from 'dayjs';
+import { COMPANY_ADDRESS_LINE } from '@/constant/company';
 
 const FONT = 'Times New Roman';
 const thin = { style: 'thin' as const };
@@ -95,6 +96,12 @@ export const generateRangeDistributionXlsx = async (
     subtitleCell.font = { name: FONT, size: 13, bold: true };
     subtitleCell.alignment = { horizontal: 'center', vertical: 'middle' };
     ws.getRow(2).height = 26;
+
+    ws.mergeCells('A3:Z3');
+    const addressCell = ws.getCell('A3');
+    addressCell.value = COMPANY_ADDRESS_LINE;
+    addressCell.font = { name: FONT, size: 11, italic: true };
+    addressCell.alignment = { horizontal: 'center', vertical: 'middle' };
 
     // ── Row 4: Header cột ─────────────────────────────────────────────────────
     const HEADERS = [

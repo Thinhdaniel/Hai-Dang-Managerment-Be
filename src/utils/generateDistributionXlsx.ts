@@ -1,5 +1,6 @@
 import ExcelJS from 'exceljs';
 import dayjs from 'dayjs';
+import { COMPANY_ADDRESS_LINE } from '@/constant/company';
 
 const FONT = 'Times New Roman';
 const thin = { style: 'thin' as const };
@@ -89,7 +90,7 @@ export const generateDistributionXlsx = async (distribution: any): Promise<Buffe
     cell(ws, 'A1').font = { name: FONT, size: 12, bold: true };
 
     ws.mergeCells('A2:D2');
-    cell(ws, 'A2').value = 'Địa chỉ CS1: Khu 23, Xã Thanh Ba, Tỉnh Phú Thọ';
+    cell(ws, 'A2').value = COMPANY_ADDRESS_LINE;
     cell(ws, 'A2').font = { name: FONT, size: 11, italic: true };
 
     ws.mergeCells('A4:P4');

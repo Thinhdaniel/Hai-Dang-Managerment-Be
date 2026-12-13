@@ -1,5 +1,6 @@
 import ExcelJS from 'exceljs';
 import dayjs from 'dayjs';
+import { COMPANY_ADDRESS_LINE } from '@/constant/company';
 import { getLogoBuffer } from '@/utils/companyAssets';
 
 const NAVY = '1A3A5C';
@@ -10,7 +11,6 @@ const HINT_BG = 'FFFFF8E1';
 const ALT_ROW = 'FFF9FAFB';
 
 const COMPANY_NAME = 'CÔNG TY TNHH MAY XUẤT KHẨU HẢI ĐĂNG';
-const COMPANY_ADDRESS = 'Địa chỉ: Khu 23, Xã Thanh Ba, Tỉnh Phú Thọ';
 
 const navyFill = (ws: ExcelJS.Worksheet, row: number, colCount: number) => {
     for (let c = 1; c <= colCount; c++) {
@@ -55,7 +55,7 @@ async function addCompanyHeader(
     ws.mergeCells(`A2:${lastCol}2`);
     ws.getRow(2).height = 18;
     const r2 = ws.getCell('A2');
-    r2.value = COMPANY_ADDRESS;
+    r2.value = COMPANY_ADDRESS_LINE;
     r2.font = { name: 'Arial', size: 10, italic: true, color: { argb: GRAY_TEXT } };
     r2.alignment = { horizontal: 'center', vertical: 'middle' };
 

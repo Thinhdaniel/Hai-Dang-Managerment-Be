@@ -88,6 +88,7 @@ test('xuất workbook báo cáo ngày khớp mẫu công ty và đúng khổ in'
     assert.equal(bc?.pageSetup.paperSize, 9);
     // Letterhead + tiêu đề đúng vị trí mẫu
     assert.ok(String(bc?.getCell('A1').value).includes('MAY XUẤT KHẨU HẢI ĐĂNG'));
+    assert.equal(bc?.getCell('A2').value, 'Địa chỉ: Thôn Thanh Vân 2, Xã Thanh Ba, Tỉnh Phú Thọ');
     assert.equal(bc?.getCell('A4').value, 'BÁO CÁO SẢN LƯỢNG NGÀY');
     assert.equal(bc?.getCell('B6').value, '18/07/2026');
     // Header bảng chuyền

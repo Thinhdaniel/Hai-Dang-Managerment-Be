@@ -1,5 +1,6 @@
 import ExcelJS from 'exceljs';
 import dayjs from 'dayjs';
+import { COMPANY_ADDRESS_LINE } from '@/constant/company';
 
 const FONT = 'Times New Roman';
 const NAVY = 'FF1F4E78';
@@ -393,6 +394,10 @@ const buildSummarySheet = (workbook: ExcelJS.Workbook, detail: any) => {
         alignment: { horizontal: 'center', vertical: 'middle' },
     });
     ws.getRow(2).height = 24;
+    mergeValue(ws, 'B3:G3', COMPANY_ADDRESS_LINE, {
+        font: { name: FONT, size: 10, italic: true },
+        alignment: { horizontal: 'center', vertical: 'middle' },
+    });
 
     mergeValue(ws, 'B4:D4', `Mã lô: ${text(batch.code)}`, { font: { name: FONT, size: 10, bold: true } });
     mergeValue(ws, 'E4:G4', `Cơ sở: ${batch.plant?.name || '-'}`, { font: { name: FONT, size: 10 } });
@@ -501,7 +506,7 @@ const buildPrintableSheet = (workbook: ExcelJS.Workbook, detail: any) => {
     ws.views = [{ showGridLines: false }];
 
     mergeValue(ws, 'A1:E1', 'CÔNG TY TNHH MAY XUẤT KHẨU HẢI ĐĂNG', { font: { name: FONT, size: 11, bold: true } });
-    mergeValue(ws, 'A2:E2', 'Địa chỉ CS1: Khu 23, Xã Thanh Ba, Tỉnh Phú Thọ', {
+    mergeValue(ws, 'A2:E2', COMPANY_ADDRESS_LINE, {
         font: { name: FONT, size: 9.5, italic: true },
     });
     mergeValue(ws, 'F1:H1', `Mã lô: ${text(batch.code)}`, {

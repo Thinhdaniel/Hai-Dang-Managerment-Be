@@ -1,5 +1,6 @@
 import ExcelJS from 'exceljs';
 import dayjs from 'dayjs';
+import { COMPANY_ADDRESS_LINE, COMPANY_SIGNING_LOCALITY } from '@/constant/company';
 
 // Mẫu "GIẤY ĐỀ NGHỊ MUA VẬT TƯ" của bộ phận kỹ thuật — A4 nằm ngang, tối giản như biểu mẫu hành chính.
 const tnr = (size = 12, bold = false, italic = false) => ({ name: 'Times New Roman' as const, size, bold, italic });
@@ -74,7 +75,7 @@ export async function generateTechnicalPurchaseRequestXlsx(pr: any): Promise<Buf
     put('G1', `Số: ${pr.requestCode || ''}`, tnr(11), AL.right);
 
     ws.mergeCells('A2:F2');
-    put('A2', 'Khu 23, Hanh Cù, Thanh Ba, Phú Thọ', tnr(11, false, true), AL.left);
+    put('A2', COMPANY_ADDRESS_LINE, tnr(11, false, true), AL.left);
 
     ws.getRow(3).height = 6;
 
@@ -143,7 +144,7 @@ export async function generateTechnicalPurchaseRequestXlsx(pr: any): Promise<Buf
     // Dòng ngày tháng — chỉ ở nửa phải, phía trên P. Giám đốc / Giám Đốc
     const year = dayjs(pr.requestDate ?? pr.createdAt).year() || dayjs().year();
     ws.mergeCells(`G${row}:L${row}`);
-    put(`G${row}`, `Hanh Cù, ngày ...... tháng ...... năm ${year}`, tnr(12, false, true), AL.center);
+    put(`G${row}`, `${COMPANY_SIGNING_LOCALITY}, ngày ...... tháng ...... năm ${year}`, tnr(12, false, true), AL.center);
     row++;
 
     // Hàng chức danh: Người đề nghị | Quản Lý | P. Giám đốc | Giám Đốc

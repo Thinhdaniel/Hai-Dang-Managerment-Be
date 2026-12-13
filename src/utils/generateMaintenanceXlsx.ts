@@ -1,5 +1,6 @@
 import ExcelJS from 'exceljs';
 import dayjs from 'dayjs';
+import { COMPANY_ADDRESS_LINE } from '@/constant/company';
 
 const thin = { style: 'thin' as const };
 const medium = { style: 'medium' as const };
@@ -142,7 +143,7 @@ export async function generateMaintenanceXlsx(m: any): Promise<Buffer> {
 
         ws.mergeCells(`A${row}:${LAST}${row}`);
         const address = ws.getCell(`A${row}`);
-        address.value = 'Địa chỉ: Khu 23, Xã Thanh Ba, Tỉnh Phú Thọ';
+        address.value = COMPANY_ADDRESS_LINE;
         address.font = tnr(10, false, true);
         address.alignment = { horizontal: 'left', vertical: 'middle' };
         row++;

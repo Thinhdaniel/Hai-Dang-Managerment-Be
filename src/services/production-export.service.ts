@@ -1,4 +1,5 @@
 import ExcelJS from 'exceljs';
+import { COMPANY_ADDRESS_LINE } from '@/constant/company';
 import { buildTimeSlotLabel } from './production.helpers';
 
 const COLORS = {
@@ -17,7 +18,6 @@ const COLORS = {
 };
 
 const COMPANY_NAME = 'CÔNG TY TNHH MAY XUẤT KHẨU HẢI ĐĂNG';
-const COMPANY_ADDRESS = 'Địa chỉ: Thôn Thanh Vân 2, Xã Thanh Ba, Tỉnh Phú Thọ';
 
 /**
  * Nhãn khung giờ dạng dải "7-8h" tính từ mốc phút. Ngày cũ (trước khi server tự
@@ -164,7 +164,7 @@ const addDailyReportSheet = (workbook: ExcelJS.Workbook, detail: any) => {
 
     sheet.mergeCells(2, 1, 2, slotSectionWidth);
     const addressCell = sheet.getCell(2, 1);
-    addressCell.value = COMPANY_ADDRESS;
+    addressCell.value = COMPANY_ADDRESS_LINE;
     addressCell.font = { italic: true, size: 10, color: { argb: COLORS.muted } };
     addressCell.alignment = { horizontal: 'left', vertical: 'middle', indent: 1 };
     sheet.getRow(2).height = 18;

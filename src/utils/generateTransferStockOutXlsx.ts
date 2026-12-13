@@ -1,5 +1,6 @@
 import ExcelJS from 'exceljs';
 import dayjs from 'dayjs';
+import { COMPANY_ADDRESS_LINE } from '@/constant/company';
 
 const FONT = 'Times New Roman';
 const thin = { style: 'thin' as const, color: { argb: 'FF4B5563' } };
@@ -123,7 +124,7 @@ export const generateTransferStockOutXlsx = async (transfer: any): Promise<Buffe
     mergeValue(ws, 'A1:D1', 'CÔNG TY TNHH MAY XUẤT KHẨU HẢI ĐĂNG', {
         font: { name: FONT, size: 12, bold: true },
     });
-    mergeValue(ws, 'A2:D2', 'Địa chỉ CS1: Khu 23, Xã Thanh Ba, Tỉnh Phú Thọ', {
+    mergeValue(ws, 'A2:D2', COMPANY_ADDRESS_LINE, {
         font: { name: FONT, size: 11, italic: true },
     });
     mergeValue(ws, 'H1:J1', `Số phiếu: ${getTransferCode(transfer)}`, {

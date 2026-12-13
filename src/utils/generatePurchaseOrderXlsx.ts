@@ -1,5 +1,6 @@
 import ExcelJS from 'exceljs';
 import dayjs from 'dayjs';
+import { COMPANY_ADDRESS_LINE } from '@/constant/company';
 
 const font = (bold = false, size = 11, italic = false) => ({
     name: 'Times New Roman' as const, size, bold, italic,
@@ -55,7 +56,7 @@ async function addSheet(
     // ROW 2: Địa chỉ
     ws.mergeCells(`A2:${lastCol}2`);
     const r2 = ws.getCell('A2');
-    r2.value = 'Địa chỉ CS1: Khu 23, Xã Thanh Ba, Tỉnh Phú Thọ';
+    r2.value = COMPANY_ADDRESS_LINE;
     r2.font = font(false, 11, true);
     r2.alignment = left;
 

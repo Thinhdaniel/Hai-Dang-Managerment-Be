@@ -1,5 +1,6 @@
 import ExcelJS from 'exceljs';
 import dayjs from 'dayjs';
+import { COMPANY_ADDRESS_LINE } from '@/constant/company';
 
 // Biên bản bàn giao máy mượn/thuê với đối tác — in ký 2 bên khi nhận hoặc trả máy.
 // Máy nhận "không tem" (không dán QR lên máy khách) nhận diện bằng serial + mã máy đối tác.
@@ -118,6 +119,7 @@ export const generateBorrowingHandoverXlsx = async (detail: any): Promise<Buffer
         font: { name: FONT, size: 9.5, italic: true },
         alignment: { horizontal: 'right', vertical: 'middle' },
     });
+    mergeValue(ws, 'A3:E3', COMPANY_ADDRESS_LINE, { font: { name: FONT, size: 9.5, italic: true } });
 
     mergeValue(ws, 'A4:I4', outbound ? 'BIÊN BẢN GIAO NHẬN MÁY CHO MƯỢN' : 'BIÊN BẢN BÀN GIAO MÁY MƯỢN / THUÊ', {
         font: { name: FONT, size: 15, bold: true },

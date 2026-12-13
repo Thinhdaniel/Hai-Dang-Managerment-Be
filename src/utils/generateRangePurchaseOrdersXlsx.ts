@@ -1,5 +1,6 @@
 import ExcelJS from 'exceljs';
 import dayjs from 'dayjs';
+import { COMPANY_ADDRESS_LINE } from '@/constant/company';
 
 /**
  * Báo cáo tổng hợp ĐẶT HÀNG theo khoảng thời gian — 4 sheet:
@@ -66,7 +67,7 @@ const addCompanyHeader = (ws: ExcelJS.Worksheet, lastCol: string, title: string,
 
     ws.mergeCells(`A2:${lastCol}2`);
     const r2 = ws.getCell('A2');
-    r2.value = 'Địa chỉ CS1: Khu 23, Xã Thanh Ba, Tỉnh Phú Thọ';
+    r2.value = COMPANY_ADDRESS_LINE;
     r2.font = font(false, 11, true);
     r2.alignment = left;
 
