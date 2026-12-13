@@ -17,7 +17,7 @@ const COLORS = {
 };
 
 const COMPANY_NAME = 'CÔNG TY TNHH MAY XUẤT KHẨU HẢI ĐĂNG';
-const COMPANY_ADDRESS = 'Địa chỉ: Khu 23, Xã Thanh Ba, Tỉnh Phú Thọ';
+const COMPANY_ADDRESS = 'Địa chỉ: Thôn Thanh Vân 2, Xã Thanh Ba, Tỉnh Phú Thọ';
 
 /**
  * Nhãn khung giờ dạng dải "7-8h" tính từ mốc phút. Ngày cũ (trước khi server tự
