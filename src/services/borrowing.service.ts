@@ -16,6 +16,7 @@ import BorrowingBatch from '@/models/BorrowingBatch';
 import QrLabel from '@/models/QrLabel';
 import QrLabelBatch from '@/models/QrLabelBatch';
 import Transfer from '@/models/Transfer';
+import { kitOutstanding, type KitReceipt } from '@/utils/borrowingKit';
 import { borrowingRepository } from '@/repositories/borrowing.repository';
 import { generateBorrowingHandoverXlsx } from '@/utils/generateBorrowingHandoverXlsx';
 import { getPagination } from '@/utils/pagination';
@@ -32,6 +33,7 @@ import { notifyAdmins, getActorName } from './notification.helper';
 import { NextFunction, Request, Response } from 'express';
 import { StatusCodes } from 'http-status-codes';
 import { returnOutboundBorrowingBatch } from './outbound-borrowing.service';
+import { assertBorrowingKitAccess } from './borrowing-kit.service';
 
 export {
     addOutboundBorrowingAssets,
@@ -368,7 +370,7 @@ const refreshBorrowingBatchStatus = async (batchId: string, session?: mongoose.C
         batch.status = batch.qrBatchId ? BORROWING_BATCH_STATUS.RECEIVING : BORROWING_BATCH_STATUS.DRAFT;
         batch.closedAt = undefined;
         batch.closedBy = undefined;
-    } else if (activeCount === 0 && returnedCount > 0) {
+    } else if (activeCount === 0 && returnedCount > 0 && !kitOutstanding(batch.kitReceipt as KitReceipt | undefined)) {
         batch.status = BORROWING_BATCH_STATUS.RETURNED;
         batch.closedAt = batch.closedAt ?? new Date();
     } else if (returnedCount > 0) {
@@ -787,12 +789,15 @@ export const exportBorrowingBatchHandover = async (req: Request, res: Response, 
     );
     if (!batch) throw new NotFoundError('Khong tim thay lo muon / thue');
 
+    const kit = batch.kitReceipt as KitReceipt | undefined;
+    if (kit) assertBorrowingKitAccess(req, batch.plantId);
     const [enrichedBatch] = await enrichBorrowingBatches([batch]);
     const items = await borrowingRepository.findByBatchId(batchId);
 
     const buffer = await generateBorrowingHandoverXlsx({
         batch: serializeBorrowingBatch(enrichedBatch),
         items: items.map(serializeBorrowing),
+        kit,
     });
 
     const filename = `BienBan-${String(enrichedBatch?.code || batchId).replace(/[^A-Za-z0-9-]/g, '')}.xlsx`;
@@ -954,6 +959,7 @@ export const receiveBorrowingBatchByQr = async (req: Request, res: Response, nex
             }
 
             const assetPayload = req.body.asset;
+            if (batch.kitReceipt) await validateKitReceiving(req, batch, [assetPayload], session);
             const machineCode =
                 trimText(assetPayload.machineCode) || (await createUniquePartnerMachineCode(batch.type, session));
             await ensureMachineCodeAvailable(machineCode, session);
@@ -1047,6 +1053,45 @@ export const receiveBorrowingBatchByQr = async (req: Request, res: Response, nex
 const UNKNOWN_BRAND_NAME = 'Không rõ nhãn hiệu';
 const normalizeBrandNameLocal = (value: string) => value.trim().replace(/\s+/g, ' ').toLowerCase();
 
+async function validateKitReceiving(
+    req: Request,
+    batch: { _id: mongoose.Types.ObjectId; plantId?: unknown; status: string; plannedQuantity: number },
+    rows: Array<{ name: string; serial?: string }>,
+    session: mongoose.ClientSession
+) {
+    assertBorrowingKitAccess(req, batch.plantId);
+    if (batch.status === 'partially_returned') throw new BadRequestError('Lô đã bắt đầu trả máy.');
+    await BorrowingBatch.updateOne({ _id: batch._id }, { $inc: { kitWorkflowRevision: 1 } }, { session });
+    const existing = await Borrowing.find({ batchId: batch._id, isDeleted: { $ne: true } })
+        .select('assetId')
+        .session(session)
+        .lean();
+    if (existing.length + rows.length > batch.plannedQuantity)
+        throw new BadRequestError('Số bộ nhận vượt số máy dự kiến của lô.');
+    const current = await Asset.find({ _id: { $in: existing.map((item) => item.assetId) } })
+        .select('name')
+        .session(session)
+        .lean();
+    const names = new Set(current.map((item) => item.name.trim().toLowerCase()));
+    const serials = new Set<string>();
+    for (const row of rows) {
+        const name = row.name.trim().toLowerCase();
+        const serial = trimText(row.serial);
+        if (names.has(name)) throw new BadRequestError('Tên bộ máy đã có trong lô.');
+        names.add(name);
+        if (!serial) continue;
+        const key = serial.toLowerCase();
+        if (
+            serials.has(key) ||
+            (await Asset.exists({ serial, isDeleted: { $ne: true }, status: { $ne: ASSET_STATUS.RETURNED_TO_PARTNER } })
+                .collation({ locale: 'vi', strength: 2 })
+                .session(session))
+        )
+            throw new BadRequestError('Serial đã có trong danh mục. Kiểm tra hồ sơ trước khi nhận.');
+        serials.add(key);
+    }
+}
+
 // May muon doi tac nhan nhanh hang loat thuong khong ro nhan hieu — dung 1 brand dung chung
 // thay vi bat nguoi dung chon tung dong, tranh chan luong nhap lieu hang tram may.
 const getOrCreateUnknownBrandId = async (session?: mongoose.ClientSession) => {
@@ -1082,6 +1127,11 @@ export const receiveBorrowingBatchBulk = async (req: Request, res: Response, nex
             }
 
             const brandId = await getOrCreateUnknownBrandId(session);
+            if (req.body.kitMode || batch.kitReceipt) await validateKitReceiving(req, batch, rows, session);
+            if (req.body.kitMode && !batch.kitReceipt) {
+                batch.kitReceipt = { version: 0, lines: [], updatedAt: new Date().toISOString() };
+                await batch.save({ session });
+            }
             const ownershipType =
                 batch.type === 'rental' ? ASSET_OWNERSHIP_TYPE.RENTAL : ASSET_OWNERSHIP_TYPE.PARTNER_BORROWED;
 
@@ -1095,7 +1145,7 @@ export const receiveBorrowingBatchBulk = async (req: Request, res: Response, nex
                         {
                             name: row.name,
                             machineCode,
-                            serial: row.serial,
+                            serial: trimText(row.serial),
                             type: 'Máy mượn đối tác',
                             model: row.model || undefined,
                             brandId,
@@ -1196,6 +1246,34 @@ export const bulkReturnBorrowingBatch = async (req: Request, res: Response, next
             if (activeItems.length !== borrowingIds.length) {
                 throw new BadRequestError('Danh sach tra co may khong thuoc lo nay hoac da duoc tra');
             }
+
+            const kit = batch.kitReceipt as KitReceipt | undefined;
+            if (kit) {
+                assertBorrowingKitAccess(req, batch.plantId);
+                await BorrowingBatch.updateOne({ _id: batch._id }, { $inc: { kitWorkflowRevision: 1 } }, { session });
+            }
+            if (
+                kit?.lines.some((line) =>
+                    line.allocations.some(
+                        (allocation) =>
+                            allocation.borrowingId !== null &&
+                            itemById.has(allocation.borrowingId) &&
+                            allocation.quantity > allocation.returned
+                    )
+                )
+            )
+                throw new BadRequestError(
+                    'Còn linh kiện của bộ chưa trả. Đối chiếu linh kiện trước khi xác nhận trả máy.'
+                );
+            const assetIds = activeItems.map((item) => item.assetId);
+            if (
+                await Transfer.exists({
+                    isDeleted: { $ne: true },
+                    status: { $in: ['pending', 'approved'] },
+                    $or: [{ assetId: { $in: assetIds } }, { assetIds: { $in: assetIds } }],
+                }).session(session)
+            )
+                throw new BadRequestError('Không thể trả máy đang có lệnh điều chuyển chưa hoàn tất.');
 
             for (const borrowing of activeItems) {
                 const payload = itemById.get(String(borrowing._id));
@@ -1380,6 +1458,10 @@ export const returnBorrowing = async (req: Request, res: Response, next: NextFun
 
     if (resolveBorrowingDirection(currentItem.direction, currentItem.type) === BORROWING_DIRECTION.OUTBOUND) {
         throw new BadRequestError('May cho doi tac muon phai duoc nhan lai trong chi tiet lo ban giao');
+    }
+    if (currentItem.batchId) {
+        const batch = await BorrowingBatch.findById(toDocumentId(currentItem.batchId)).select('kitReceipt');
+        if (batch?.kitReceipt) throw new BadRequestError('Trả bộ máy trong chi tiết lô để đối chiếu linh kiện.');
     }
 
     const item = await borrowingRepository.updateById(borrowingId, {

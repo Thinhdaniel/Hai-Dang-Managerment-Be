@@ -124,6 +124,13 @@ const BorrowingBatchSchema = new mongoose.Schema(
             type: [String],
             default: [],
         },
+        kitReceipt: {
+            type: mongoose.Schema.Types.Mixed,
+            default: undefined,
+        },
+        kitDocumentRevision: Number,
+        kitWorkflowRevision: Number,
+        kitDocumentOrder: { type: [String], default: undefined },
         createdBy: {
             type: mongoose.Schema.Types.ObjectId,
             ref: 'User',

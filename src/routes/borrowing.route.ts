@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import multer from 'multer';
 import { authenticate } from '@/middlewares/authenticationMiddleware';
 import { authorize } from '@/middlewares/authorizationMiddleware';
 import { validateObjectId } from '@/middlewares/objectIdValidation';
@@ -19,6 +20,20 @@ import {
     updateBorrowingBatchSchema,
 } from '@/validations/borrowing.validation';
 import { ROLE_GROUPS } from '@/constant/permissions';
+import asyncHandler from '@/utils/asyncHandler';
+import { BadRequestError } from '@/errors/customError';
+import {
+    getBorrowingKit,
+    orderBorrowingKitDocuments,
+    readBorrowingKitDocument,
+    updateBorrowingKit,
+    uploadBorrowingKitDocument,
+} from '@/services/borrowing-kit.service';
+import {
+    orderBorrowingKitDocumentsSchema,
+    returnBorrowingKitSchema,
+    saveBorrowingKitSchema,
+} from '@/validations/borrowing-kit.validation';
 
 const router = Router();
 
@@ -27,6 +42,42 @@ router.use(authenticate);
 router.get('/batches', authorize(...ROLE_GROUPS.MANAGEMENT), borrowingController.getAllBorrowingBatches);
 // Dat truoc '/batches/:id' de 'stats' khong bi validateObjectId chan
 router.get('/batches/stats', authorize(...ROLE_GROUPS.MANAGEMENT), borrowingController.getBorrowingBatchStats);
+const kitAccess = [authorize(...ROLE_GROUPS.MANAGEMENT), validateObjectId];
+const kitUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 5 * 1024 * 1024, files: 1, fields: 0 },
+});
+router.get('/batches/:id/kit', ...kitAccess, asyncHandler(getBorrowingKit));
+router.put(
+    '/batches/:id/kit',
+    ...kitAccess,
+    validator(saveBorrowingKitSchema),
+    asyncHandler((req, res) => updateBorrowingKit(req, res, 'save'))
+);
+router.post(
+    '/batches/:id/kit/returns',
+    ...kitAccess,
+    validator(returnBorrowingKitSchema),
+    asyncHandler((req, res) => updateBorrowingKit(req, res, 'return'))
+);
+router.post(
+    '/batches/:id/kit/documents',
+    ...kitAccess,
+    (req, res, next) =>
+        kitUpload.single('image')(req, res, (error) =>
+            next(
+                error instanceof multer.MulterError ? new BadRequestError('Chọn một ảnh chứng từ, tối đa 5 MB.') : error
+            )
+        ),
+    asyncHandler(uploadBorrowingKitDocument)
+);
+router.get('/batches/:id/kit/documents/:documentId', ...kitAccess, asyncHandler(readBorrowingKitDocument));
+router.put(
+    '/batches/:id/kit/documents',
+    ...kitAccess,
+    validator(orderBorrowingKitDocumentsSchema),
+    asyncHandler(orderBorrowingKitDocuments)
+);
 router.get(
     '/batches/:id/export-xlsx',
     authorize(...ROLE_GROUPS.MANAGEMENT),

@@ -239,6 +239,7 @@ export const receiveBorrowingBatchByQrSchema = z.object({
 // Nhan nhanh nhieu may chua tung co tren he thong (sap tra ngay) - moi dong toi thieu ten may,
 // khong bat brand/type/model de khong can biet du thong tin truoc khi tra.
 export const receiveBorrowingBatchBulkSchema = z.object({
+    kitMode: z.boolean().optional(),
     rows: z
         .array(
             z.object({

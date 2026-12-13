@@ -44,6 +44,10 @@ const TransferSchema = new mongoose.Schema(
                         type: String,
                         trim: true,
                     },
+                    kitParts: {
+                        type: [{ _id: false, name: String, unit: String, quantity: Number }],
+                        default: undefined,
+                    },
                 },
             ],
             default: [],
@@ -93,6 +97,7 @@ const TransferSchema = new mongoose.Schema(
             type: [String],
             default: [],
         },
+        kitPartsConfirmed: Boolean,
         cancelledBy: {
             type: mongoose.Schema.Types.ObjectId,
             ref: 'User',

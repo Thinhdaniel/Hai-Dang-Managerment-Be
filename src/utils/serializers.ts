@@ -321,6 +321,13 @@ export const serializeTransfer = (input: any) => {
               area: item?.area,
               machineCode: item?.machineCode,
               name: item?.name,
+              kitParts: Array.isArray(item?.kitParts)
+                  ? item.kitParts.map((part: any) => ({
+                        name: part.name,
+                        unit: part.unit,
+                        quantity: part.quantity,
+                    }))
+                  : undefined,
           }))
         : [];
 
@@ -350,6 +357,7 @@ export const serializeTransfer = (input: any) => {
         rejectReason: transfer?.rejectReason,
         receivedBy: transfer?.receivedBy,
         handoverImages: transfer?.handoverImages ?? [],
+        kitPartsConfirmed: transfer?.kitPartsConfirmed,
         cancelledBy: toId(transfer?.cancelledBy),
         cancelledAt: toIso(transfer?.cancelledAt),
         cancelReason: transfer?.cancelReason,

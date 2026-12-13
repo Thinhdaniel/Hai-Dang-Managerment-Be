@@ -1,6 +1,7 @@
 import ExcelJS from 'exceljs';
 import dayjs from 'dayjs';
 import { COMPANY_ADDRESS_LINE } from '@/constant/company';
+import type { KitReceipt } from './borrowingKit';
 
 // Biên bản bàn giao máy mượn/thuê với đối tác — in ký 2 bên khi nhận hoặc trả máy.
 // Máy nhận "không tem" (không dán QR lên máy khách) nhận diện bằng serial + mã máy đối tác.
@@ -276,6 +277,40 @@ export const generateBorrowingHandoverXlsx = async (detail: any): Promise<Buffer
     );
     styleRangeBorder(ws, totalRow, totalRow, 1, 9);
     rowIndex += 2;
+
+    const kit = detail.kit as KitReceipt | undefined;
+    if (!outbound && kit?.lines.length) {
+        const byItem = new Map(items.map((item) => [item.id, item.asset?.machineCode || item.asset?.name]));
+        mergeValue(ws, `A${rowIndex}:I${rowIndex}`, 'ĐỐI CHIẾU LINH KIỆN', {
+            font: { name: FONT, size: 11, bold: true },
+        });
+        rowIndex++;
+        const addPart = (part: string, set: string, values: string) => {
+            mergeValue(ws, `A${rowIndex}:C${rowIndex}`, part, { alignment: { wrapText: true, vertical: 'middle' } });
+            mergeValue(ws, `D${rowIndex}:E${rowIndex}`, set, { alignment: { wrapText: true, vertical: 'middle' } });
+            mergeValue(ws, `F${rowIndex}:I${rowIndex}`, values, { alignment: { wrapText: true, vertical: 'middle' } });
+            ws.getRow(rowIndex).height = 30;
+            styleRangeBorder(ws, rowIndex, rowIndex, 1, 9);
+            rowIndex++;
+        };
+        addPart('Linh kiện', 'Bộ máy', 'Theo biên bản / Thực nhận / Đã trả / Còn giữ');
+        for (const line of kit.lines) {
+            const quantity = line.allocations.reduce((sum, allocation) => sum + allocation.quantity, 0);
+            const returned = line.allocations.reduce((sum, allocation) => sum + allocation.returned, 0);
+            addPart(
+                line.name,
+                'Tổng dòng',
+                `${line.expected} / ${quantity} / ${returned} / ${quantity - returned} ${line.unit}`
+            );
+            for (const a of line.allocations)
+                addPart(
+                    line.name,
+                    byItem.get(a.borrowingId) || 'Chưa phân bộ',
+                    `— / ${a.quantity} / ${a.returned} / ${a.quantity - a.returned} ${line.unit}`
+                );
+        }
+        rowIndex++;
+    }
 
     mergeValue(
         ws,

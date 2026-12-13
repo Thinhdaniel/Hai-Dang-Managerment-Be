@@ -15,6 +15,11 @@ import Transfer from '@/models/Transfer';
 import { NextFunction, Request, Response } from 'express';
 import { StatusCodes } from 'http-status-codes';
 import customResponse from '@/utils/response';
+import Borrowing from '@/models/Borrowing';
+import BorrowingBatch from '@/models/BorrowingBatch';
+import { USER_ROLE } from '@/constant/allowedRoles';
+import { resolveBorrowingDirection } from '@/constant/borrowing';
+import { kitPartsForBorrowing, type KitReceipt } from '@/utils/borrowingKit';
 
 const ASSET_SOCKET_EVENTS = {
     CREATED: 'asset:created',
@@ -340,12 +345,60 @@ export const getAssetById = async (req: Request, res: Response, next: NextFuncti
         .populate('updatedBy')
         .sort('-createdAt');
 
+    let borrowingKit;
+    const ownPlant = req.user?.plantId;
+    const ownPlantId = typeof ownPlant === 'object' && ownPlant && '_id' in ownPlant ? ownPlant._id : ownPlant;
+    const canReadKit =
+        req.role === USER_ROLE.ADMIN ||
+        req.role === USER_ROLE.DIRECTOR ||
+        ((req.role === USER_ROLE.MANAGER || req.role === USER_ROLE.STAFF) &&
+            !!ownPlantId &&
+            String(ownPlantId) === String(asset.plantId?._id ?? asset.plantId));
+    if (
+        canReadKit &&
+        [ASSET_OWNERSHIP_TYPE.PARTNER_BORROWED, ASSET_OWNERSHIP_TYPE.RENTAL].includes(
+            asset.ownershipType as ASSET_OWNERSHIP_TYPE
+        )
+    ) {
+        const links = await Borrowing.find({
+            assetId: asset._id,
+            batchId: { $exists: true, $ne: null },
+            status: { $in: ['active', 'returned'] },
+            isDeleted: { $ne: true },
+        })
+            .select('batchId type direction status')
+            .sort('-borrowTime')
+            .lean();
+        const inbound = links.filter((link) => resolveBorrowingDirection(link.direction, link.type) === 'inbound');
+        const item = inbound.find((link) => link.status === 'active') ?? inbound[0];
+        if (item) {
+            const batch = await BorrowingBatch.findOne({
+                _id: item.batchId,
+                isDeleted: { $ne: true },
+                kitReceipt: { $exists: true },
+            })
+                .select('code plantId kitReceipt')
+                .lean();
+            if (batch?.kitReceipt)
+                borrowingKit = {
+                    batchId: String(batch._id),
+                    batchCode: batch.code,
+                    canOpenBatch:
+                        req.role === USER_ROLE.ADMIN ||
+                        req.role === USER_ROLE.DIRECTOR ||
+                        (req.role === USER_ROLE.MANAGER && String(ownPlantId) === String(batch.plantId)),
+                    parts: kitPartsForBorrowing(batch.kitReceipt as KitReceipt, String(item._id)),
+                };
+        }
+    }
+
     return res.status(StatusCodes.OK).json(
         customResponse({
             data: {
                 ...serializeAsset(asset),
                 hasOpenTransfer: !!openTransfer,
                 disposalRecords: disposalRecords.map(serializeAssetDisposalItem),
+                borrowingKit,
             },
             message: 'Lay thong tin thiet bi thanh cong',
             status: StatusCodes.OK,

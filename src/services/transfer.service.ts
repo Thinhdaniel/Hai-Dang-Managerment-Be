@@ -1,19 +1,23 @@
 import { ASSET_STATUS } from '@/constant/assetStatus';
-import { BORROWING_DIRECTION, BORROWING_ITEM_STATUS } from '@/constant/borrowing';
+import { BORROWING_DIRECTION, BORROWING_ITEM_STATUS, resolveBorrowingDirection } from '@/constant/borrowing';
 import { BadRequestError, DuplicateError, NotFoundError } from '@/errors/customError';
 import Asset from '@/models/Asset';
 import Borrowing from '@/models/Borrowing';
+import BorrowingBatch from '@/models/BorrowingBatch';
+import Transfer from '@/models/Transfer';
 import TransferHistory from '@/models/TransferHistory';
 import User from '@/models/User';
 import { transferRepository } from '@/repositories/transfer.repository';
 import { getPagination } from '@/utils/pagination';
 import { serializeTransfer } from '@/utils/serializers';
 import { isAssetStatusBlockedForTransfer } from '@/utils/transferEligibility';
+import { kitPartsForBorrowing, type KitReceipt } from '@/utils/borrowingKit';
 import { sendSerializedItem, sendSerializedList, sendSerializedPage } from './service.helpers';
 import { notifyAdmins, notifyUser, getActorName } from './notification.helper';
 import { appendWorkflowSystemMessage } from './chat.service';
 import { NextFunction, Request, Response } from 'express';
 import { StatusCodes } from 'http-status-codes';
+import mongoose from 'mongoose';
 
 const buildFilter = async (query: Request['query']) => {
     const filter: Record<string, any> = { isDeleted: { $ne: true } };
@@ -260,7 +264,16 @@ export const createTransfer = async (req: Request, res: Response, next: NextFunc
         );
     }
 
-    const item = await transferRepository.create({
+    const links = await Borrowing.find({
+        assetId: { $in: requestedAssetIds },
+        batchId: { $exists: true, $ne: null },
+        status: 'active',
+        isDeleted: { $ne: true },
+    })
+        .select('assetId batchId direction type')
+        .lean();
+    const inbound = links.filter((link) => resolveBorrowingDirection(link.direction, link.type) === 'inbound');
+    const buildTransfer = (parts = new Map<string, Array<{ name: string; unit: string; quantity: number }>>()) => ({
         ...req.body,
         assetId: firstAsset._id,
         assetIds: assets.map((asset) => asset._id),
@@ -272,10 +285,54 @@ export const createTransfer = async (req: Request, res: Response, next: NextFunc
             area: trimLocation(asset.area),
             machineCode: asset.machineCode,
             name: asset.name,
+            kitParts: parts.get(String(asset._id)),
         })),
         toArea,
         createdBy: req.userId,
     });
+
+    const item = inbound.length
+        ? await mongoose.connection.transaction(async (session) => {
+              const filter = { _id: { $in: inbound.map((link) => link.batchId) }, isDeleted: { $ne: true } };
+              // Share a write with receipt/return updates before taking the transfer snapshot.
+              await BorrowingBatch.updateMany(filter, { $inc: { kitWorkflowRevision: 1 } }, { session });
+              const remaining = await Borrowing.countDocuments({
+                  _id: { $in: inbound.map((link) => link._id) },
+                  status: 'active',
+                  isDeleted: { $ne: true },
+              }).session(session);
+              if (remaining !== inbound.length)
+                  throw new BadRequestError('Máy trong lô không còn ở trạng thái đang mượn.');
+              if (
+                  await Transfer.exists({
+                      isDeleted: { $ne: true },
+                      status: { $in: ['pending', 'approved'] },
+                      $or: [{ assetId: { $in: requestedAssetIds } }, { assetIds: { $in: requestedAssetIds } }],
+                  }).session(session)
+              )
+                  throw new DuplicateError('Thiết bị đang có lệnh điều chuyển chưa hoàn tất.');
+              const kits = await BorrowingBatch.find(filter).select('kitReceipt').session(session).lean();
+              const byBatch = new Map(
+                  kits.map((batch) => [String(batch._id), batch.kitReceipt as KitReceipt | undefined])
+              );
+              const parts = new Map(
+                  inbound.flatMap((link) => {
+                      const kit = byBatch.get(String(link.batchId));
+                      if (!kit) return [];
+                      return [
+                          [
+                              String(link.assetId),
+                              kitPartsForBorrowing(kit, String(link._id))
+                                  .filter((part) => part.onHand > 0)
+                                  .map((part) => ({ name: part.name, unit: part.unit, quantity: part.onHand })),
+                          ] as const,
+                      ];
+                  })
+              );
+              const [created] = await Transfer.create([buildTransfer(parts)], { session });
+              return created;
+          })
+        : await transferRepository.create(buildTransfer());
 
     const createdItem = await transferRepository.findById(String(item._id));
 
@@ -436,6 +493,11 @@ export const completeTransfer = async (req: Request, res: Response, next: NextFu
     if (currentTransfer.status !== 'approved') {
         throw new BadRequestError('Chi co the hoan thanh lenh dieu chuyen da duoc duyet');
     }
+    if (
+        currentTransfer.sourceSnapshots?.some((item: { kitParts?: unknown[] }) => item.kitParts?.length) &&
+        req.body.kitPartsConfirmed !== true
+    )
+        throw new BadRequestError('Cần xác nhận đủ linh kiện theo từng bộ trước khi hoàn tất điều chuyển.');
 
     const itemAssetIds = getTransferAssetIds(currentTransfer);
     const currentAssets = await loadTransferableAssets(itemAssetIds);
@@ -446,6 +508,7 @@ export const completeTransfer = async (req: Request, res: Response, next: NextFu
         completedAt: new Date(),
         receivedBy: req.body.receivedBy?.trim() || undefined,
         handoverImages: req.body.handoverImages || [],
+        kitPartsConfirmed: req.body.kitPartsConfirmed === true ? true : undefined,
     });
 
     if (!item) throw new NotFoundError('Khong tim thay lenh dieu chuyen');

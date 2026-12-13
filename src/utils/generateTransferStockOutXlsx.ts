@@ -233,6 +233,27 @@ export const generateTransferStockOutXlsx = async (transfer: any): Promise<Buffe
     cell(ws, `A${currentRowIndex}`).border = border;
     ws.getRow(currentRowIndex).height = 24;
 
+    const kits = (transfer.sourceSnapshots ?? []).filter((item: any) => Array.isArray(item.kitParts));
+    if (kits.length) {
+        currentRowIndex += 2;
+        mergeValue(ws, `A${currentRowIndex}:J${currentRowIndex}`, 'LINH KIỆN ĐI KÈM THEO BỘ', {
+            font: { name: FONT, size: 11, bold: true },
+        });
+        for (const kit of kits) {
+            const rows = kit.kitParts.length ? kit.kitParts : [null];
+            for (const part of rows) {
+                currentRowIndex++;
+                const value = part
+                    ? `${kit.machineCode}: ${part.name} · ${part.quantity} ${part.unit}`
+                    : `${kit.machineCode}: Không có linh kiện đã phân bộ đang giữ`;
+                mergeValue(ws, `A${currentRowIndex}:J${currentRowIndex}`, value, {
+                    font: { name: FONT, size: 10 },
+                    alignment: { wrapText: true, vertical: 'middle' },
+                });
+                ws.getRow(currentRowIndex).height = value.length > 130 ? 30 : 17;
+            }
+        }
+    }
     const noteRow = currentRowIndex + 2;
     mergeValue(
         ws,
