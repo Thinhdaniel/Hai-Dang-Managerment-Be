@@ -9,6 +9,7 @@ import { startRealityOperationsSchedule } from './services/reality-operations.se
 import { startExecutiveBriefingSchedule } from './services/executive-briefing.service';
 import { startProductionReminderSchedule } from './services/production-reminder.service';
 import { ensureProductionAccessDefaults } from './services/production-access.service';
+import {startTransferReminders} from './services/transfer-reminder.service';
 import { startMaterialCustodyReminderSchedule } from './services/material-custody-reminder.service';
 
 const PORT = config.port || 8080;
@@ -52,6 +53,7 @@ connectDB().then(async () => {
 
     // Nhắc thu hồi CCDC sắp đến hạn/quá hạn; khử trùng theo ngày và có Telegram fallback.
     startMaterialCustodyReminderSchedule();
+    startTransferReminders();
 });
 
 const exitHandler = () => {

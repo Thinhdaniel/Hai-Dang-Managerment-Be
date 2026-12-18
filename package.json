@@ -22,7 +22,7 @@
     "test:asset-search": "tsx --test src/utils/__tests__/assetSearch.test.ts",
     "test:worker-password": "tsx --test src/routes/__tests__/worker-password.http.test.ts",
     "test:borrowing": "tsx --test src/validations/__tests__/borrowing-outbound.test.ts src/utils/__tests__/borrowingHandoverXlsx.test.ts src/utils/__tests__/borrowingTimeline.test.ts",
-    "test:transfer": "tsx --test src/utils/__tests__/transferEligibility.test.ts",
+    "test:transfer": "tsx --test src/utils/__tests__/transferEligibility.test.ts src/services/__tests__/transfer-workflow.integration.test.ts",
     "test:material-custody": "tsx --test src/services/__tests__/material-custody-reminder.helpers.test.ts src/services/__tests__/material-custody.rules.test.ts src/utils/__tests__/generateMaterialCustodyXlsx.test.ts",
     "test:material-custody:integration": "tsx --test src/services/__tests__/material-custody.integration.test.ts",
     "migrate:borrowing-direction": "node scripts/backfill-borrowing-directions.mjs",

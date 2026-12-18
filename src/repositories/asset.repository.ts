@@ -52,7 +52,7 @@ export const assetRepository = {
     },
 
     updateById(id: string, update: Record<string, unknown>) {
-        return Asset.findOneAndUpdate({ _id: id, isDeleted: { $ne: true } }, update, {
+        return Asset.findOneAndUpdate({ _id: id,transferLock:null, isDeleted: { $ne: true } }, update, {
             returnDocument: 'after',
             runValidators: true,
         })
@@ -61,7 +61,7 @@ export const assetRepository = {
     },
 
     softDeleteById(id: string, update: Record<string, unknown>) {
-        return Asset.findOneAndUpdate({ _id: id, isDeleted: { $ne: true } }, update, {
+        return Asset.findOneAndUpdate({ _id: id,transferLock:null, isDeleted: { $ne: true } }, update, {
             returnDocument: 'after',
         });
     },

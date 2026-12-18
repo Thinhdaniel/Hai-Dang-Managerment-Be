@@ -1,3 +1,4 @@
+import {openTransferFilter,openIds} from '@/utils/transferWorkflow';
 import ExcelJS from 'exceljs';
 import { ASSET_OWNERSHIP_TYPE, ASSET_STATUS } from '@/constant/assetStatus';
 import { emitToAll } from '@/lib/socket';
@@ -78,7 +79,10 @@ const buildFilter = (query: Request['query']) => {
             filter.ownershipType = query.ownershipType;
         }
     }
-    if (query.plantId) filter.plantId = query.plantId;
+    if (query.plantId) {
+        filter.plantId=query.plantId;
+        if (!status) andConditions.push({status:{$ne:ASSET_STATUS.IN_TRANSIT}});
+    }
     if (query.name) filter.name = query.name;
     if (query.model) {
         andConditions.push({
@@ -113,6 +117,9 @@ const assertValidAssetOwnershipStatus = (status?: string, ownershipType?: string
 
 const assertLoanedOutStatusManagedByWorkflow = (currentStatus?: string, nextStatus?: string) => {
     if (currentStatus === nextStatus) return;
+    if (currentStatus===ASSET_STATUS.IN_TRANSIT || ['in_transit','awaiting_installation','inspection'].includes(nextStatus||'') ||
+        (currentStatus===ASSET_STATUS.AWAITING_INSTALLATION&&nextStatus===ASSET_STATUS.ACTIVE))
+        throw new BadRequestError('Cập nhật trạng thái giao nhận và xác nhận lắp trong lệnh điều chuyển.');
     if (currentStatus === ASSET_STATUS.LOANED_OUT || nextStatus === ASSET_STATUS.LOANED_OUT) {
         throw new BadRequestError('Trang thai dang cho doi tac muon chi duoc cap nhat trong module muon/tra may');
     }
@@ -226,19 +233,10 @@ export const getAllAssets = async (req: Request, res: Response, next: NextFuncti
     ]);
 
     const assetIds = assets.map((a) => a._id);
-    const openTransfers = await Transfer.find({
-        isDeleted: { $ne: true },
-        status: { $in: ['pending', 'approved'] },
-        $or: [{ assetId: { $in: assetIds } }, { assetIds: { $in: assetIds } }],
-    }).select('assetId assetIds');
+    const openTransfers = await Transfer.find(openTransferFilter(assetIds)).select('assetId assetIds openAssetIds');
 
     const openTransferIds = new Set(
-        openTransfers
-            .flatMap((transfer: any) => [
-                transfer.assetId ? String(transfer.assetId) : undefined,
-                ...(Array.isArray(transfer.assetIds) ? transfer.assetIds.map(String) : []),
-            ])
-            .filter(Boolean)
+        openTransfers.flatMap(openIds)
     );
 
     const serializedAssets = assets.map((a) => ({
@@ -324,11 +322,7 @@ export const getAssetById = async (req: Request, res: Response, next: NextFuncti
 
     if (!asset) throw new NotFoundError('Khong tim thay thiet bi');
 
-    const openTransfer = await Transfer.findOne({
-        isDeleted: { $ne: true },
-        status: { $in: ['pending', 'approved'] },
-        $or: [{ assetId: asset._id }, { assetIds: asset._id }],
-    });
+    const openTransfer = await Transfer.findOne(openTransferFilter([asset._id]));
     const disposalRecords = await AssetDisposalItem.find({
         isDeleted: { $ne: true },
         assetId: asset._id,
@@ -462,6 +456,7 @@ export const getPublicAssetByPublicId = async (req: Request, res: Response, next
 export const updateAsset = async (req: Request, res: Response, next: NextFunction) => {
     const currentAsset = await assetRepository.findById(String(req.params.id));
     if (!currentAsset) throw new NotFoundError('Khong tim thay thiet bi');
+    if(currentAsset.transferLock||await Transfer.exists(openTransferFilter([currentAsset._id]))) throw new BadRequestError('Máy đang có lệnh điều chuyển mở.');
 
     assertValidAssetOwnershipStatus(
         req.body.status ?? currentAsset.status,
@@ -501,6 +496,7 @@ export const updateAsset = async (req: Request, res: Response, next: NextFunctio
 export const updateAssetStatus = async (req: Request, res: Response, next: NextFunction) => {
     const currentAsset = await assetRepository.findById(String(req.params.id));
     if (!currentAsset) throw new NotFoundError('Khong tim thay thiet bi');
+    if(currentAsset.transferLock||await Transfer.exists(openTransferFilter([currentAsset._id]))) throw new BadRequestError('Máy đang có lệnh điều chuyển mở.');
 
     assertValidAssetOwnershipStatus(req.body.status, currentAsset.ownershipType);
     assertLoanedOutStatusManagedByWorkflow(currentAsset.status, req.body.status);
@@ -527,6 +523,7 @@ export const updateAssetStatus = async (req: Request, res: Response, next: NextF
 export const deleteAsset = async (req: Request, res: Response, next: NextFunction) => {
     const currentAsset = await assetRepository.findById(String(req.params.id));
     if (!currentAsset) throw new NotFoundError('Khong tim thay thiet bi');
+    if(currentAsset.transferLock||await Transfer.exists(openTransferFilter([currentAsset._id]))) throw new BadRequestError('Máy đang có lệnh điều chuyển mở.');
     if (currentAsset.status === ASSET_STATUS.LOANED_OUT) {
         throw new BadRequestError('Khong the xoa may dang cho doi tac muon');
     }

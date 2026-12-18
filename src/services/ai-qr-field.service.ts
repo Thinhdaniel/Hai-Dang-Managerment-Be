@@ -1,3 +1,4 @@
+import {openTransferFilter,transferScope} from '@/utils/transferWorkflow';
 import type { Request, Response } from 'express';
 import { StatusCodes } from 'http-status-codes';
 import mongoose from 'mongoose';
@@ -442,11 +443,7 @@ export const getQrFieldInsight = async (req: Request, res: Response) => {
             .populate('assetIds')
             .populate('plantId')
             .lean(),
-        Transfer.find({
-            isDeleted: { $ne: true },
-            ...openAssetFilter(objectId),
-            status: { $in: ['pending', 'approved'] },
-        })
+        Transfer.find({$and:[openTransferFilter([objectId]),transferScope(req)]})
             .sort({ createdAt: -1 })
             .limit(5)
             .populate('assetId')
@@ -455,6 +452,7 @@ export const getQrFieldInsight = async (req: Request, res: Response) => {
             .populate('toPlantId')
             .lean(),
         Transfer.find({
+            $and:[transferScope(req)],
             isDeleted: { $ne: true },
             ...openAssetFilter(objectId),
         })

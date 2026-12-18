@@ -1,3 +1,4 @@
+import { openTransferFilter } from '@/utils/transferWorkflow';
 import Transfer from '@/models/Transfer';
 import { applyPopulate, WORKFLOW_POPULATE } from '@/services/service.helpers';
 
@@ -18,13 +19,14 @@ export const transferRepository = {
         return Transfer.create(data);
     },
 
-    findById(id: string) {
-        return applyPopulate(Transfer.findOne({ _id: id, isDeleted: { $ne: true } }), WORKFLOW_POPULATE.transfer);
+    findById(id: string,scope:TransferFilter={}) {
+        return applyPopulate(Transfer.findOne({ ...scope, _id: id, isDeleted: { $ne: true } }), WORKFLOW_POPULATE.transfer);
     },
 
-    findByAssetId(assetId: string) {
+    findByAssetId(assetId: string,scope:TransferFilter={}) {
         return applyPopulate(
             Transfer.find({
+                $and:[scope],
                 isDeleted: { $ne: true },
                 $or: [{ assetId }, { assetIds: assetId }],
             }),
@@ -50,19 +52,11 @@ export const transferRepository = {
     },
 
     findOpenByAssetId(assetId: string) {
-        return Transfer.findOne({
-            isDeleted: { $ne: true },
-            status: { $in: ['pending', 'approved'] },
-            $or: [{ assetId }, { assetIds: assetId }],
-        }).sort({ createdAt: -1 });
+        return Transfer.findOne(openTransferFilter([assetId])).sort({ createdAt: -1 });
     },
 
     findOpenByAssetIds(assetIds: string[]) {
-        return Transfer.find({
-            isDeleted: { $ne: true },
-            status: { $in: ['pending', 'approved'] },
-            $or: [{ assetId: { $in: assetIds } }, { assetIds: { $in: assetIds } }],
-        }).sort({ createdAt: -1 });
+        return Transfer.find(openTransferFilter(assetIds)).sort({ createdAt: -1 });
     },
 
     updateById(id: string, update: Record<string, unknown>) {

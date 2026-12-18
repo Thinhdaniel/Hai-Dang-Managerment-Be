@@ -1,3 +1,4 @@
+import {openTransferFilter,openIds} from '@/utils/transferWorkflow';
 import mongoose from 'mongoose';
 import type { Request, Response } from 'express';
 import type { z } from 'zod';
@@ -19,11 +20,6 @@ import {
 import { sendSuccess } from './service.helpers';
 
 const param = (req: Request, name: string) => String(req.params[name]);
-const openTransfers = (assetIds: mongoose.Types.ObjectId[]) => ({
-    isDeleted: { $ne: true },
-    status: { $in: ['pending', 'approved'] },
-    $or: [{ assetId: { $in: assetIds } }, { assetIds: { $in: assetIds } }],
-});
 
 export function assertBorrowingKitAccess(req: Request, plantId: unknown) {
     const userPlant = (req.user as { plantId?: { _id?: unknown } | string } | undefined)?.plantId;
@@ -105,12 +101,12 @@ export async function updateBorrowingKit(req: Request, res: Response, action: 's
             .select('_id assetId status')
             .session(session)
             .lean();
-        const transfers = await Transfer.find(openTransfers(items.map((item) => item.assetId)))
-            .select('assetId assetIds')
+        const transfers = await Transfer.find(openTransferFilter(items.map((item) => item.assetId)))
+            .select('assetId assetIds openAssetIds')
             .session(session)
             .lean();
         const moving = new Set(
-            transfers.flatMap((transfer) => [String(transfer.assetId), ...transfer.assetIds.map(String)])
+            transfers.flatMap(openIds)
         );
         const blocked = new Set(
             items.filter((item) => moving.has(String(item.assetId))).map((item) => String(item._id))

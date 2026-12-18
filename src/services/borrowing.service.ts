@@ -1,3 +1,4 @@
+import {openTransferFilter} from '@/utils/transferWorkflow';
 import { customAlphabet } from 'nanoid';
 import mongoose from 'mongoose';
 import { ASSET_OWNERSHIP_TYPE, ASSET_STATUS } from '@/constant/assetStatus';
@@ -1267,11 +1268,7 @@ export const bulkReturnBorrowingBatch = async (req: Request, res: Response, next
                 );
             const assetIds = activeItems.map((item) => item.assetId);
             if (
-                await Transfer.exists({
-                    isDeleted: { $ne: true },
-                    status: { $in: ['pending', 'approved'] },
-                    $or: [{ assetId: { $in: assetIds } }, { assetIds: { $in: assetIds } }],
-                }).session(session)
+                await Transfer.exists(openTransferFilter(assetIds)).session(session)
             )
                 throw new BadRequestError('Không thể trả máy đang có lệnh điều chuyển chưa hoàn tất.');
 
@@ -1382,11 +1379,7 @@ export const createBorrowing = async (req: Request, res: Response, next: NextFun
         throw new DuplicateError('Thiet bi dang co giao dich muon / thue chua hoan tat');
     }
 
-    const approvedTransfer = await Transfer.findOne({
-        assetId: req.body.assetId,
-        status: 'approved',
-        isDeleted: { $ne: true },
-    });
+    const approvedTransfer = await Transfer.findOne(openTransferFilter([req.body.assetId]));
     if (approvedTransfer) {
         throw new BadRequestError('Thiet bi dang trong qua trinh dieu chuyen, khong the tao giao dich');
     }

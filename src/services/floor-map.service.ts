@@ -15,7 +15,7 @@ import customResponse from '@/utils/response';
 // Sơ đồ mặt bằng xưởng: khu vực (FloorZone) + vị trí máy (asset.floorPos), toạ độ % 0-100.
 // Trạng thái máy trên sơ đồ cập nhật real-time qua sự kiện socket asset:updated sẵn có.
 
-const EXCLUDED_STATUSES = [ASSET_STATUS.LOANED_OUT, ASSET_STATUS.DISPOSED, ASSET_STATUS.RETURNED_TO_PARTNER];
+const EXCLUDED_STATUSES = [ASSET_STATUS.IN_TRANSIT,ASSET_STATUS.LOANED_OUT, ASSET_STATUS.DISPOSED, ASSET_STATUS.RETURNED_TO_PARTNER];
 
 const serializeZone = (zone: any) => ({
     id: String(zone._id),
@@ -578,7 +578,7 @@ export const saveFloorPositions = async (req: Request, res: Response) => {
                 ? { $set: { floorPos: after, updatedBy } }
                 : { $unset: { floorPos: 1 }, $set: { updatedBy } };
             const changed = await Asset.findOneAndUpdate(
-                { _id: asset._id, isDeleted: { $ne: true }, ...currentFilter },
+                {transferLock:null, _id: asset._id, isDeleted: { $ne: true }, ...currentFilter },
                 update,
                 { returnDocument: 'after' }
             );
@@ -688,7 +688,7 @@ export const rollbackFloorMapRevision = async (req: Request, res: Response) => {
                 ? { $set: { floorPos: before, updatedBy: req.userId } }
                 : { $unset: { floorPos: 1 }, $set: { updatedBy: req.userId } };
             const asset = await Asset.findOneAndUpdate(
-                { _id: change.assetId, plantId: revision.plantId, isDeleted: { $ne: true }, ...currentFilter },
+                {transferLock:null, _id: change.assetId, plantId: revision.plantId, isDeleted: { $ne: true }, ...currentFilter },
                 update,
                 { returnDocument: 'after' }
             );

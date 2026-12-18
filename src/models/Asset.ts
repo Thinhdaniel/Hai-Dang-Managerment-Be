@@ -56,6 +56,12 @@ const AssetSchema = new mongoose.Schema(
             type: String,
             trim: true,
         },
+        // Row-level reservation; never use the status alone to decide if a machine can move.
+        transferLock: { type: mongoose.Schema.Types.ObjectId, ref: 'Transfer' },
+        lastMovementAt: Date,
+        pendingInstallTransferId: { type: mongoose.Schema.Types.ObjectId, ref: 'Transfer' },
+        installedAt: Date,
+        installedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
         ownershipType: {
             type: String,
             enum: Object.values(ASSET_OWNERSHIP_TYPE),

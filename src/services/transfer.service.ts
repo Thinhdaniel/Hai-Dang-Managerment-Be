@@ -1,177 +1,139 @@
-import { ASSET_STATUS } from '@/constant/assetStatus';
-import { BORROWING_DIRECTION, BORROWING_ITEM_STATUS, resolveBorrowingDirection } from '@/constant/borrowing';
-import { BadRequestError, DuplicateError, NotFoundError } from '@/errors/customError';
+import { BadRequestError, NotFoundError } from '@/errors/customError';
 import Asset from '@/models/Asset';
-import Borrowing from '@/models/Borrowing';
-import BorrowingBatch from '@/models/BorrowingBatch';
-import Transfer from '@/models/Transfer';
-import TransferHistory from '@/models/TransferHistory';
 import User from '@/models/User';
+import Transfer from '@/models/Transfer';
 import { transferRepository } from '@/repositories/transfer.repository';
-import { getPagination } from '@/utils/pagination';
+import { getPagination, buildPaginatedResponse } from '@/utils/pagination';
 import { serializeTransfer } from '@/utils/serializers';
-import { isAssetStatusBlockedForTransfer } from '@/utils/transferEligibility';
-import { kitPartsForBorrowing, type KitReceipt } from '@/utils/borrowingKit';
-import { sendSerializedItem, sendSerializedList, sendSerializedPage } from './service.helpers';
-import { notifyAdmins, notifyUser, getActorName } from './notification.helper';
+import { pilotPlants, queueFilters, transferActor, transferScope, stringId } from '@/utils/transferWorkflow';
+import { sendSerializedItem, sendSerializedList, sendSuccess } from './service.helpers';
+import { completeLegacy, createOrder, decideOrder, moveMachines } from './transfer-workflow.service';
+import { notifyUser } from './notification.helper';
 import { appendWorkflowSystemMessage } from './chat.service';
+import { emitToAll } from '@/lib/socket';
 import { NextFunction, Request, Response } from 'express';
 import { StatusCodes } from 'http-status-codes';
-import mongoose from 'mongoose';
-
-const buildFilter = async (query: Request['query']) => {
-    const filter: Record<string, any> = { isDeleted: { $ne: true } };
-    const andConditions: Record<string, any>[] = [];
-
-    if (query.assetId) andConditions.push({ $or: [{ assetId: query.assetId }, { assetIds: query.assetId }] });
-    if (query.fromPlantId) filter.fromPlantId = query.fromPlantId;
-    if (query.toPlantId) filter.toPlantId = query.toPlantId;
-    if (query.status) filter.status = query.status;
-
-    if (query.search) {
-        const regex = new RegExp(String(query.search), 'i');
-        const assetIds = await Asset.find({
-            isDeleted: { $ne: true },
-            $or: [{ name: regex }, { machineCode: regex }, { serial: regex }],
-        }).distinct('_id');
-
-        andConditions.push({
-            $or: [
-                { reason: regex },
-                { note: regex },
-                { fromArea: regex },
-                { toArea: regex },
-                { assetId: { $in: assetIds } },
-                { assetIds: { $in: assetIds } },
-            ],
-        });
-    }
-
-    if (andConditions.length) {
-        filter.$and = andConditions;
-    }
-
-    return filter;
-};
 
 const getParamValue = (value: string | string[]) => (Array.isArray(value) ? value[0] : value);
-const trimLocation = (value?: string | null) => value?.trim() || undefined;
-const toDocumentId = (value: unknown) =>
-    value && typeof value === 'object' && '_id' in (value as Record<string, unknown>)
-        ? String((value as Record<string, unknown>)._id)
-        : String(value);
-const sameId = (left: unknown, right: unknown) => String(left) === String(right);
-
-const getTransferAssets = (transfer: any) => {
-    const populatedAssets = Array.isArray(transfer?.assetIds)
-        ? transfer.assetIds.filter((asset: any) => asset && typeof asset === 'object' && asset._id)
-        : [];
-
-    if (populatedAssets.length) return populatedAssets;
-    return transfer?.assetId && typeof transfer.assetId === 'object' ? [transfer.assetId] : [];
-};
-
-const getTransferAssetIds = (transfer: any): string[] => {
-    const populatedAssetIds = getTransferAssets(transfer).map((asset: any) => toDocumentId(asset));
-    if (populatedAssetIds.length) return populatedAssetIds;
-
-    return [toDocumentId(transfer.assetId)].filter((assetId): assetId is string =>
-        Boolean(assetId && assetId !== 'undefined')
-    );
-};
-
-const formatAssetLabel = (assets: any[]) => {
-    if (assets.length === 1) return assets[0]?.name || 'Thiet bi';
-    return `${assets.length} thiet bi`;
-};
-
-const buildSourceAreaSummary = (assets: any[]) => {
-    const areas = Array.from(new Set(assets.map((asset) => trimLocation(asset.area)).filter(Boolean)));
-    if (!areas.length) return undefined;
-    if (areas.length === 1) return areas[0];
-    return 'Nhiều khu vực';
-};
-
-const loadTransferableAssets = async (assetIds: string[]) => {
-    const [assets, blockingBorrowings] = await Promise.all([
-        Asset.find({ _id: { $in: assetIds }, isDeleted: { $ne: true } }),
-        Borrowing.find({
-            assetId: { $in: assetIds },
-            direction: BORROWING_DIRECTION.OUTBOUND,
-            status: { $in: [BORROWING_ITEM_STATUS.DRAFT, BORROWING_ITEM_STATUS.ACTIVE] },
+const buildFilter = async (req: Request) => {
+    const { query } = req;
+    const conditions: Record<string, unknown>[] = [transferScope(req), { isDeleted: { $ne: true } }];
+    for (const key of ['assetId', 'fromPlantId', 'toPlantId', 'status']) {
+        const v = query[key];
+        if (!v) continue;
+        if (typeof v !== 'string' || (key !== 'status' && !/^[a-f\d]{24}$/i.test(v)))
+            throw new BadRequestError('Bộ lọc không hợp lệ.');
+        conditions.push(key === 'assetId' ? { $or: [{ assetId: v }, { assetIds: v }] } : { [key]: v });
+    }
+    const time = (value: unknown) => {
+        const date = new Date(String(value));
+        if (!Number.isFinite(+date)) throw new BadRequestError('Ngày lọc không hợp lệ.');
+        return date;
+    };
+    if (query.from) conditions.push({ transferDate: { $gte: time(query.from) } });
+    if (query.to) conditions.push({ transferDate: { $lte: time(query.to) } });
+    if (query.kind === 'internal' || query.kind === 'external')
+        conditions.push({ $expr: { [query.kind === 'internal' ? '$eq' : '$ne']: ['$fromPlantId', '$toPlantId'] } });
+    if (query.overdue === 'true')
+        conditions.push({
+            status: { $in: ['approved', 'pending'] },
+            expectedAt: { $lt: new Date() },
+            sourceSnapshots: { $elemMatch: { closedAt: null, receivedAt: null } },
+        });
+    if (query.issue === 'true') conditions.push(queueFilters(transferActor(req)).issue);
+    const term = String(query.search || '')
+        .trim()
+        .slice(0, 120);
+    if (term) {
+        const regex = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+        const assetIds = await Asset.find({
             isDeleted: { $ne: true },
-        }).select('assetId'),
-    ]);
-
-    if (assets.length !== assetIds.length) {
-        throw new NotFoundError('Mot so thiet bi khong ton tai');
+            $or: [{ name: regex }, { machineCode: regex }, { serial: regex }, { legacyTagNumber: regex }],
+        }).distinct('_id');
+        const choices: Record<string, unknown>[] = [
+            'reason',
+            'note',
+            'code',
+            'fromArea',
+            'toArea',
+            'sourceName',
+            'destinationName',
+            'sourceSnapshots.machineCode',
+            'sourceSnapshots.legacyTagNumber',
+            'sourceSnapshots.serial',
+            'sourceSnapshots.name',
+        ].map((key) => ({ [key]: regex }));
+        choices.push({ assetId: { $in: assetIds } }, { assetIds: { $in: assetIds } });
+        const legacy = /^(?:TRF-(\d{4})-)?([0-9a-f]{4,24})$/i.exec(term);
+        if (legacy)
+            choices.push({
+                code: null,
+                $expr: { $regexMatch: { input: { $toString: '$_id' }, regex: legacy[2] + '$', options: 'i' } },
+            });
+        conditions.push({ $or: choices });
     }
-
-    const blockedLifecycleAssets = assets.filter((asset) => isAssetStatusBlockedForTransfer(asset.status));
-    if (blockedLifecycleAssets.length) {
-        throw new BadRequestError(
-            `Khong the dieu chuyen may dang cho doi tac muon, da dong hoac dang vao quy trinh thanh ly: ${blockedLifecycleAssets.map((asset) => asset.machineCode || asset.name).join(', ')}`
-        );
-    }
-
-    if (blockingBorrowings.length) {
-        const blockedIds = new Set(blockingBorrowings.map((item) => String(item.assetId)));
-        const blockedLabels = assets
-            .filter((asset) => blockedIds.has(String(asset._id)))
-            .map((asset) => asset.machineCode || asset.name)
-            .join(', ');
-        throw new BadRequestError(
-            `Khong the dieu chuyen may dang nam trong lo cho doi tac muon chua ket thuc: ${blockedLabels}`
-        );
-    }
-
-    return assets;
+    return conditions;
 };
 
-export const getAllTransfers = async (req: Request, res: Response, next: NextFunction) => {
-    const filter = await buildFilter(req.query);
-    const { page, limit, skip } = getPagination(req.query as Record<string, any>);
-
-    const [items, total] = await Promise.all([
-        transferRepository.findMany(filter, { sort: '-createdAt', skip, limit }),
-        transferRepository.countDocuments(filter),
+export const getAllTransfers = async (req: Request, res: Response, _next: NextFunction) => {
+    const conditions = await buildFilter(req);
+    const queues = queueFilters(transferActor(req));
+    const key = String(req.query.queue || 'all');
+    const selected = Object.hasOwn(queues, key) ? (key as keyof typeof queues) : 'all';
+    const { page, limit, skip } = getPagination({ ...req.query, limit: Math.min(200, Number(req.query.limit) || 10) });
+    const filter = { $and: [...conditions, queues[selected]] };
+    const [counts, items] = await Promise.all([
+        Promise.all(
+            Object.entries(queues).map(
+                async ([name, f]) => [name, await Transfer.countDocuments({ $and: [...conditions, f] })] as const
+            )
+        ),
+        transferRepository.findMany(filter, {
+            limit,
+            skip,
+            sort: selected === 'all' ? '-createdAt -_id' : 'expectedAt -createdAt -_id',
+        }),
     ]);
-
-    return sendSerializedPage(
+    const totals = Object.fromEntries(counts);
+    return sendSuccess(
         res,
-        items,
-        total,
-        page,
-        limit,
-        serializeTransfer,
-        'Lay danh sach dieu chuyen thanh cong'
+        { ...buildPaginatedResponse(items.map(serializeTransfer), totals[selected], page, limit), counts: totals },
+        'Danh sách điều chuyển'
     );
 };
 
-export const getTransferByAsset = async (req: Request, res: Response, next: NextFunction) => {
-    const assetId = getParamValue(req.params.assetId);
-    const items = await transferRepository.findByAssetId(assetId);
-
-    return sendSerializedList(res, items, serializeTransfer, 'Lay lich su dieu chuyen thanh cong');
+export const getTransferConfig = async (req: Request, res: Response) => {
+    transferScope(req);
+    return sendSuccess(res, { version: 2, plants: pilotPlants() }, 'Cấu hình giao nhận');
 };
 
-export const getTransferById = async (req: Request, res: Response, next: NextFunction) => {
-    const transferId = getParamValue(req.params.id);
-    const item = await transferRepository.findById(transferId);
+export const getTransferByAsset = async (req: Request, res: Response, _next: NextFunction) => {
+    const items = await transferRepository.findByAssetId(getParamValue(req.params.assetId), transferScope(req));
+    return sendSerializedList(res, items, serializeTransfer, 'Lịch sử điều chuyển');
+};
 
-    if (!item) throw new NotFoundError('Khong tim thay lenh dieu chuyen');
-
-    return sendSerializedItem(res, item, serializeTransfer, 'Lay chi tiet dieu chuyen thanh cong');
+async function scopedOrder(req: Request, id: string) {
+    const item = await transferRepository.findById(id, transferScope(req));
+    if (!item) throw new NotFoundError('Không tìm thấy lệnh trong phạm vi cơ sở.');
+    return item;
+}
+export const getTransferById = async (req: Request, res: Response, _next: NextFunction) => {
+    return sendSerializedItem(
+        res,
+        await scopedOrder(req, getParamValue(req.params.id)),
+        serializeTransfer,
+        'Chi tiết lệnh điều chuyển'
+    );
 };
 
 const getUserDisplayName = (user: any) => user?.fullname || user?.username || user?.email || '';
 
 const buildTransferUserNames = async (transfer: any) => {
     const ids = [
-        toDocumentId(transfer.createdBy),
-        toDocumentId(transfer.approvedBy),
-        toDocumentId(transfer.completedBy),
-        toDocumentId(transfer.cancelledBy),
+        stringId(transfer.createdBy),
+        stringId(transfer.approvedBy),
+        stringId(transfer.completedBy),
+        stringId(transfer.cancelledBy),
     ].filter((id) => id && id !== 'undefined');
 
     if (!ids.length) return {};
@@ -182,16 +144,16 @@ const buildTransferUserNames = async (transfer: any) => {
     const byId = new Map(users.map((user: any) => [String(user._id), getUserDisplayName(user)]));
 
     return {
-        createdByName: byId.get(toDocumentId(transfer.createdBy)) || '',
-        approvedByName: byId.get(toDocumentId(transfer.approvedBy)) || '',
-        completedByName: byId.get(toDocumentId(transfer.completedBy)) || '',
-        cancelledByName: byId.get(toDocumentId(transfer.cancelledBy)) || '',
+        createdByName: byId.get(stringId(transfer.createdBy)) || '',
+        approvedByName: byId.get(stringId(transfer.approvedBy)) || '',
+        completedByName: byId.get(stringId(transfer.completedBy)) || '',
+        cancelledByName: byId.get(stringId(transfer.cancelledBy)) || '',
     };
 };
 
 export const exportTransferStockOutXlsx = async (req: Request, res: Response, next: NextFunction) => {
     const transferId = getParamValue(req.params.id);
-    const item = await transferRepository.findById(transferId);
+    const item = await scopedOrder(req, transferId);
 
     if (!item) throw new NotFoundError('Khong tim thay lenh dieu chuyen');
     if (!['approved', 'completed'].includes(String((item as any).status))) {
@@ -200,6 +162,7 @@ export const exportTransferStockOutXlsx = async (req: Request, res: Response, ne
 
     const plain = {
         ...serializeTransfer(item),
+        eventId: typeof req.query.eventId === 'string' ? req.query.eventId : undefined,
         ...(await buildTransferUserNames(item)),
     };
 
@@ -216,417 +179,101 @@ export const exportTransferStockOutXlsx = async (req: Request, res: Response, ne
     return res.status(StatusCodes.OK).send(buffer);
 };
 
-export const createTransfer = async (req: Request, res: Response, next: NextFunction) => {
-    const requestedAssetIds = Array.from(
-        new Set([...(req.body.assetIds ?? []), req.body.assetId].filter(Boolean).map(String))
-    );
+const titles: Record<string, string> = {
+    create: 'Có lệnh điều chuyển chờ duyệt',
+    approve: 'Đã duyệt điều chuyển',
+    reject: 'Đã từ chối điều chuyển',
+    cancel: 'Đã hủy điều chuyển',
+    complete: 'Đã bàn giao máy',
+    dispatch: 'Đã xuất máy, chờ nhận',
+    receive: 'Đã nhận máy',
+    internal: 'Đã bàn giao nội bộ',
+    resolve: 'Đã xử lý chênh lệch',
+    report: 'Phát sinh chênh lệch',
+    return: 'Đã nhận lại tại nơi đi',
+    close_unsent: 'Đã đóng phần chưa xuất',
+    install: 'Đã đưa máy vào sử dụng',
+};
 
-    if (!requestedAssetIds.length) {
-        throw new BadRequestError('Vui long chon thiet bi');
-    }
-
-    const assets = await loadTransferableAssets(requestedAssetIds);
-
-    const existingOpenTransfers = await transferRepository.findOpenByAssetIds(requestedAssetIds);
-
-    if (existingOpenTransfers.length) {
-        const blockedAssetIds = new Set(
-            existingOpenTransfers.flatMap((transfer: any) => getTransferAssetIds(transfer))
-        );
-        const blockedNames = assets
-            .filter((asset) => blockedAssetIds.has(String(asset._id)))
-            .map((asset) => asset.name)
-            .join(', ');
-
-        throw new DuplicateError(
-            blockedNames
-                ? `Thiet bi dang co lenh dieu chuyen chua hoan tat: ${blockedNames}`
-                : 'Thiet bi dang co lenh dieu chuyen chua hoan tat'
-        );
-    }
-
-    const [firstAsset] = assets;
-    const hasDifferentSource = assets.some((asset) => !sameId(asset.plantId, firstAsset.plantId));
-
-    if (hasDifferentSource) {
-        throw new BadRequestError('Chi co the tao mot lenh cho cac thiet bi cung co so hien tai');
-    }
-
-    const fromArea = buildSourceAreaSummary(assets);
-    const toArea = trimLocation(req.body.toArea);
-    const unchangedDestinationAssets = assets.filter(
-        (asset) => sameId(asset.plantId, req.body.toPlantId) && trimLocation(asset.area) === toArea
-    );
-
-    if (unchangedDestinationAssets.length) {
-        throw new BadRequestError(
-            `Vi tri dieu chuyen moi phai khac vi tri hien tai cua thiet bi: ${unchangedDestinationAssets.map((asset) => asset.name).join(', ')}`
-        );
-    }
-
-    const links = await Borrowing.find({
-        assetId: { $in: requestedAssetIds },
-        batchId: { $exists: true, $ne: null },
-        status: 'active',
-        isDeleted: { $ne: true },
-    })
-        .select('assetId batchId direction type')
+export async function notifyTransfer(item: any, title: string, message: string, exclude?: string, technical = false) {
+    const managers = { role: 'manager', plantId: { $in: [stringId(item.fromPlantId), stringId(item.toPlantId)] } };
+    const roles: Record<string, unknown>[] = [managers, { role: { $in: ['admin', 'director'] } }];
+    if (technical) roles.push({ role: 'staff', plantId: stringId(item.toPlantId) });
+    const users = await User.find({ $or: roles, isDeleted: { $ne: true } })
+        .select('_id')
         .lean();
-    const inbound = links.filter((link) => resolveBorrowingDirection(link.direction, link.type) === 'inbound');
-    const buildTransfer = (parts = new Map<string, Array<{ name: string; unit: string; quantity: number }>>()) => ({
-        ...req.body,
-        assetId: firstAsset._id,
-        assetIds: assets.map((asset) => asset._id),
-        fromPlantId: firstAsset.plantId,
-        fromArea,
-        sourceSnapshots: assets.map((asset) => ({
-            assetId: asset._id,
-            plantId: asset.plantId,
-            area: trimLocation(asset.area),
-            machineCode: asset.machineCode,
-            name: asset.name,
-            kitParts: parts.get(String(asset._id)),
-        })),
-        toArea,
-        createdBy: req.userId,
-    });
-
-    const item = inbound.length
-        ? await mongoose.connection.transaction(async (session) => {
-              const filter = { _id: { $in: inbound.map((link) => link.batchId) }, isDeleted: { $ne: true } };
-              // Share a write with receipt/return updates before taking the transfer snapshot.
-              await BorrowingBatch.updateMany(filter, { $inc: { kitWorkflowRevision: 1 } }, { session });
-              const remaining = await Borrowing.countDocuments({
-                  _id: { $in: inbound.map((link) => link._id) },
-                  status: 'active',
-                  isDeleted: { $ne: true },
-              }).session(session);
-              if (remaining !== inbound.length)
-                  throw new BadRequestError('Máy trong lô không còn ở trạng thái đang mượn.');
-              if (
-                  await Transfer.exists({
-                      isDeleted: { $ne: true },
-                      status: { $in: ['pending', 'approved'] },
-                      $or: [{ assetId: { $in: requestedAssetIds } }, { assetIds: { $in: requestedAssetIds } }],
-                  }).session(session)
-              )
-                  throw new DuplicateError('Thiết bị đang có lệnh điều chuyển chưa hoàn tất.');
-              const kits = await BorrowingBatch.find(filter).select('kitReceipt').session(session).lean();
-              const byBatch = new Map(
-                  kits.map((batch) => [String(batch._id), batch.kitReceipt as KitReceipt | undefined])
-              );
-              const parts = new Map(
-                  inbound.flatMap((link) => {
-                      const kit = byBatch.get(String(link.batchId));
-                      if (!kit) return [];
-                      return [
-                          [
-                              String(link.assetId),
-                              kitPartsForBorrowing(kit, String(link._id))
-                                  .filter((part) => part.onHand > 0)
-                                  .map((part) => ({ name: part.name, unit: part.unit, quantity: part.onHand })),
-                          ] as const,
-                      ];
-                  })
-              );
-              const [created] = await Transfer.create([buildTransfer(parts)], { session });
-              return created;
-          })
-        : await transferRepository.create(buildTransfer());
-
-    const createdItem = await transferRepository.findById(String(item._id));
-
-    if (!createdItem) throw new NotFoundError('Khong tim thay lenh dieu chuyen');
-
-    // Send notification to admins about new transfer request
-    const assetName = formatAssetLabel(getTransferAssets(createdItem));
-    const actorName = await getActorName(req.userId);
-    await notifyAdmins(
-        'notify:new',
-        {
-            type: 'warning',
-            actionType: 'transfer',
-            actionId: String(createdItem._id),
-            title: 'Yêu cầu điều chuyển mới',
-            message: `${actorName} đã tạo yêu cầu điều chuyển ${assetName} từ ${createdItem.fromArea} đến ${createdItem.toArea}`,
-        },
-        { excludeUserIds: [req.userId] }
-    );
-
-    void appendWorkflowSystemMessage(
-        'transfer',
-        String(createdItem._id),
-        `${actorName} đã tạo lệnh điều chuyển ${assetName} từ ${createdItem.fromArea} đến ${createdItem.toArea}.`,
-        req.userId
-    );
-
-    return sendSerializedItem(
-        res,
-        createdItem,
-        serializeTransfer,
-        'Tao lenh dieu chuyen thanh cong',
-        StatusCodes.CREATED
-    );
-};
-
-export const approveTransfer = async (req: Request, res: Response, next: NextFunction) => {
-    const transferId = getParamValue(req.params.id);
-    const currentTransfer = await transferRepository.findById(transferId);
-
-    if (!currentTransfer) throw new NotFoundError('Khong tim thay lenh dieu chuyen');
-    if (currentTransfer.status !== 'pending') {
-        throw new BadRequestError('Chi co the duyet lenh dieu chuyen dang cho xu ly');
-    }
-
-    await loadTransferableAssets(getTransferAssetIds(currentTransfer));
-
-    const item = await transferRepository.updateById(transferId, {
-        status: 'approved',
-        approvedBy: req.userId,
-        approvedAt: new Date(),
-        rejectReason: null,
-    });
-
-    if (!item) throw new NotFoundError('Khong tim thay lenh dieu chuyen');
-
-    // Send notification about approved transfer
-    const assetName = formatAssetLabel(getTransferAssets(item));
-    const actorName = await getActorName(req.userId);
-    await notifyAdmins(
-        'notify:new',
-        {
-            type: 'success',
-            actionType: 'transfer',
-            actionId: String(item._id),
-            title: 'Điều chuyển đã được duyệt',
-            message: `${actorName} đã duyệt điều chuyển ${assetName}`,
-        },
-        { excludeUserIds: [req.userId, String((item as any).createdBy)] }
-    );
-
-    // Notify người tạo lệnh
-    const createdById = String((item as any).createdBy);
-    if (createdById && createdById !== req.userId) {
-        await notifyUser(createdById, 'notify:new', {
-            type: 'success',
-            actionType: 'transfer',
-            actionId: String(item._id),
-            title: 'Lệnh điều chuyển đã được duyệt',
-            message: `${actorName} đã duyệt lệnh điều chuyển ${assetName}`,
-            isRead: false,
-            createdAt: new Date().toISOString(),
-        });
-    }
-
-    void appendWorkflowSystemMessage(
-        'transfer',
-        String(item._id),
-        `${actorName} đã duyệt lệnh điều chuyển ${assetName}.`,
-        req.userId
-    );
-
-    return sendSerializedItem(res, item, serializeTransfer, 'Duyet dieu chuyen thanh cong');
-};
-
-export const rejectTransfer = async (req: Request, res: Response, next: NextFunction) => {
-    const transferId = getParamValue(req.params.id);
-    const currentTransfer = await transferRepository.findById(transferId);
-
-    if (!currentTransfer) throw new NotFoundError('Khong tim thay lenh dieu chuyen');
-    if (currentTransfer.status !== 'pending') {
-        throw new BadRequestError('Chi co the tu choi lenh dieu chuyen dang cho xu ly');
-    }
-
-    const item = await transferRepository.updateById(transferId, {
-        status: 'rejected',
-        rejectReason: req.body.reason,
-        approvedBy: req.userId,
-        approvedAt: new Date(),
-    });
-
-    if (!item) throw new NotFoundError('Khong tim thay lenh dieu chuyen');
-
-    const assetName = formatAssetLabel(getTransferAssets(item));
-    const actorName = await getActorName(req.userId);
-
-    await notifyAdmins(
-        'notify:new',
-        {
-            type: 'error',
-            actionType: 'transfer',
-            actionId: String(item._id),
-            title: 'Điều chuyển bị từ chối',
-            message: `${actorName} đã từ chối điều chuyển ${assetName}: ${item.rejectReason || 'Không có lý do'}`,
-        },
-        { excludeUserIds: [req.userId, String((item as any).createdBy)] }
-    );
-
-    // Notify người tạo lệnh
-    const createdById = String((item as any).createdBy);
-    if (createdById && createdById !== req.userId) {
-        await notifyUser(createdById, 'notify:new', {
-            type: 'error',
-            actionType: 'transfer',
-            actionId: String(item._id),
-            title: 'Lệnh điều chuyển bị từ chối',
-            message: `${actorName} đã từ chối lệnh điều chuyển ${assetName}: ${item.rejectReason || 'Không có lý do'}`,
-            isRead: false,
-            createdAt: new Date().toISOString(),
-        });
-    }
-
-    void appendWorkflowSystemMessage(
-        'transfer',
-        String(item._id),
-        `${actorName} đã từ chối lệnh điều chuyển ${assetName}. Lý do: ${item.rejectReason || 'Không có lý do'}`,
-        req.userId
-    );
-
-    return sendSerializedItem(res, item, serializeTransfer, 'Tu choi dieu chuyen thanh cong');
-};
-
-export const completeTransfer = async (req: Request, res: Response, next: NextFunction) => {
-    const transferId = getParamValue(req.params.id);
-    const currentTransfer = await transferRepository.findById(transferId);
-
-    if (!currentTransfer) throw new NotFoundError('Khong tim thay lenh dieu chuyen');
-    if (currentTransfer.status !== 'approved') {
-        throw new BadRequestError('Chi co the hoan thanh lenh dieu chuyen da duoc duyet');
-    }
-    if (
-        currentTransfer.sourceSnapshots?.some((item: { kitParts?: unknown[] }) => item.kitParts?.length) &&
-        req.body.kitPartsConfirmed !== true
-    )
-        throw new BadRequestError('Cần xác nhận đủ linh kiện theo từng bộ trước khi hoàn tất điều chuyển.');
-
-    const itemAssetIds = getTransferAssetIds(currentTransfer);
-    const currentAssets = await loadTransferableAssets(itemAssetIds);
-
-    const item = await transferRepository.updateById(transferId, {
-        status: 'completed',
-        completedBy: req.userId,
-        completedAt: new Date(),
-        receivedBy: req.body.receivedBy?.trim() || undefined,
-        handoverImages: req.body.handoverImages || [],
-        kitPartsConfirmed: req.body.kitPartsConfirmed === true ? true : undefined,
-    });
-
-    if (!item) throw new NotFoundError('Khong tim thay lenh dieu chuyen');
-
-    const statusByAssetId = new Map(
-        currentAssets.map((asset: any) => [toDocumentId(asset), String(asset.status || ASSET_STATUS.ACTIVE)])
-    );
-
     await Promise.all(
-        itemAssetIds.map((assetId) =>
-            Asset.findByIdAndUpdate(assetId, {
-                plantId: toDocumentId(item.toPlantId),
-                area: item.toArea ?? null,
-                status: statusByAssetId.get(assetId) || ASSET_STATUS.ACTIVE,
-                updatedBy: req.userId,
-            })
-        )
+        users
+            .filter((u) => stringId(u) !== exclude)
+            .map((u) =>
+                notifyUser(stringId(u), 'notify:new', {
+                    type: 'info',
+                    actionType: 'transfer',
+                    actionId: stringId(item),
+                    title,
+                    message,
+                })
+            )
     );
+}
 
-    // Ghi TransferHistory
-    const fromPlantName = (item.fromPlantId as any)?.name || String(item.fromPlantId);
-    const toPlantName = (item.toPlantId as any)?.name || String(item.toPlantId);
-    await TransferHistory.insertMany(
-        itemAssetIds.map((assetId) => ({
-            machineId: assetId,
-            fromPlantId: toDocumentId(item.fromPlantId),
-            fromPlant: fromPlantName,
-            toPlantId: toDocumentId(item.toPlantId),
-            toPlant: toPlantName,
-            note: item.note || undefined,
-            createdBy: req.userId,
-        }))
-    );
+async function broadcast(item: any, actorId: string) {
+    const event = item.events?.at(-1);
+    if (!event) return;
+    const ids = event.assetIds.map(stringId);
+    const selected = item.sourceSnapshots.filter((r: any) => ids.includes(stringId(r.assetId)));
+    const issues = selected.filter((r: any) => r.issue && !r.issue.resolvedAt);
+    const waiting =
+        event.action !== 'install' &&
+        selected.some((r: any) => (r.finalStatus || r.receiveStatus) === 'awaiting_installation');
+    const title = issues.length ? 'Cần đối chiếu giao nhận máy' : titles[event.action];
+    const message = [
+        item.code || 'Điều chuyển',
+        item.sourceName || item.fromPlantId?.name,
+        '→',
+        item.destinationName || item.toPlantId?.name,
+        '·',
+        ids.length + ' máy',
+        ...issues
+            .slice(0, 3)
+            .map((r: any) => '· ' + r.machineCode + ': ' + r.issue.reason + ' (' + r.issue.owner + ')'),
+        waiting ? '· Có máy chờ lắp' : '',
+    ]
+        .join(' ')
+        .trim();
+    emitToAll('asset:updated', { action: 'transfer', changedFields: ['plantId', 'status', 'area', 'floorPos'] });
+    await Promise.all([
+        notifyTransfer(item, title, message, actorId, waiting),
+        appendWorkflowSystemMessage(
+            'transfer',
+            stringId(item),
+            event.actorName + ': ' + title + '. ' + message,
+            actorId
+        ),
+    ]);
+}
 
-    const assetName = formatAssetLabel(getTransferAssets(item));
-    const actorName = await getActorName(req.userId);
-
-    await notifyAdmins(
-        'notify:new',
-        {
-            type: 'success',
-            actionType: 'transfer',
-            actionId: String(item._id),
-            title: 'Điều chuyển hoàn tất',
-            message: `${actorName} đã hoàn tất điều chuyển ${assetName} đến ${item.toArea || toPlantName}`,
-        },
-        { excludeUserIds: [req.userId, String((item as any).createdBy)] }
-    );
-
-    // Notify người tạo lệnh
-    const createdById = String((item as any).createdBy);
-    if (createdById && createdById !== req.userId) {
-        await notifyUser(createdById, 'notify:new', {
-            type: 'success',
-            actionType: 'transfer',
-            actionId: String(item._id),
-            title: 'Lệnh điều chuyển hoàn tất',
-            message: `${assetName} đã được điều chuyển thành công đến ${item.toArea || toPlantName}`,
-            isRead: false,
-            createdAt: new Date().toISOString(),
-        });
-    }
-
-    void appendWorkflowSystemMessage(
-        'transfer',
-        String(item._id),
-        `${actorName} đã hoàn tất điều chuyển ${assetName} đến ${item.toArea || toPlantName}.`,
-        req.userId
-    );
-
-    return sendSerializedItem(res, item, serializeTransfer, 'Hoan thanh dieu chuyen thanh cong');
-};
-
-export const cancelTransfer = async (req: Request, res: Response, next: NextFunction) => {
-    const transferId = getParamValue(req.params.id);
-    const currentTransfer = await transferRepository.findById(transferId);
-
-    if (!currentTransfer) throw new NotFoundError('Khong tim thay lenh dieu chuyen');
-    if (currentTransfer.status !== 'pending') {
-        throw new BadRequestError('Chi co the huy lenh dieu chuyen dang cho xu ly');
-    }
-
-    // Chỉ Giám đốc trở lên (Super Admin + Giám đốc) mới được hủy lệnh điều chuyển
-    const isDirectorUp = ['admin', 'director'].includes(String(req.role ?? ''));
-    if (!isDirectorUp) {
-        throw new BadRequestError('Chi Giam doc tro len moi duoc huy lenh dieu chuyen');
-    }
-
-    const item = await transferRepository.updateById(transferId, {
-        status: 'cancelled',
-        cancelledBy: req.userId,
-        cancelledAt: new Date(),
-        cancelReason: req.body.reason,
-    });
-
-    if (!item) throw new NotFoundError('Khong tim thay lenh dieu chuyen');
-
-    const assetName = formatAssetLabel(getTransferAssets(item));
-    const actorName = await getActorName(req.userId);
-
-    await notifyAdmins(
-        'notify:new',
-        {
-            type: 'warning',
-            actionType: 'transfer',
-            actionId: String(item._id),
-            title: 'Lệnh điều chuyển bị hủy',
-            message: `${actorName} đã hủy lệnh điều chuyển ${assetName}: ${req.body.reason}`,
-        },
-        { excludeUserIds: [req.userId, String((item as any).createdBy)] }
-    );
-
-    void appendWorkflowSystemMessage(
-        'transfer',
-        String(item._id),
-        `${actorName} đã hủy lệnh điều chuyển ${assetName}. Lý do: ${req.body.reason}`,
-        req.userId
-    );
-
-    return sendSerializedItem(res, item, serializeTransfer, 'Huy dieu chuyen thanh cong');
-};
+const mutation =
+    (execute: (req: Request, id: string) => Promise<{ id: string; replay?: boolean }>, created = false) =>
+    async (req: Request, res: Response, _next: NextFunction) => {
+        transferScope(req);
+        const result = await execute(req, getParamValue(req.params.id));
+        const item = await scopedOrder(req, result.id);
+        if (!result.replay)
+            void broadcast(item, String(req.userId)).catch((error) =>
+                console.error('[Transfer] Không gửi được thông báo', error)
+            );
+        return sendSerializedItem(
+            res,
+            item,
+            serializeTransfer,
+            'Đã lưu lệnh điều chuyển',
+            created ? StatusCodes.CREATED : StatusCodes.OK
+        );
+    };
+export const createTransfer = mutation((req) => createOrder(req.body, transferActor(req)), true);
+export const approveTransfer = mutation((req, id) => decideOrder(id, 'approve', transferActor(req)));
+export const rejectTransfer = mutation((req, id) => decideOrder(id, 'reject', transferActor(req), req.body.reason));
+export const cancelTransfer = mutation((req, id) => decideOrder(id, 'cancel', transferActor(req), req.body.reason));
+export const completeTransfer = mutation((req, id) => completeLegacy(id, req.body, transferActor(req)));
+export const moveTransfer = mutation((req, id) => moveMachines(id, req.body, transferActor(req)));

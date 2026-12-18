@@ -1,3 +1,4 @@
+import {openIds,transferProgress} from '@/utils/transferWorkflow';
 import { endOfDay, endOfMonth, endOfWeek, format, startOfDay, startOfMonth, startOfWeek, subWeeks } from 'date-fns';
 import Asset from '@/models/Asset';
 import Transfer from '@/models/Transfer';
@@ -10,6 +11,7 @@ const normalize = (v?: string) =>
 const rxOf = (v: string) => new RegExp(v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
 
 const ASSET_STATUS_LABEL: Record<string, string> = {
+    in_transit:'Đang vận chuyển',awaiting_installation:'Chờ lắp',inspection:'Chờ kiểm tra',
     active: 'Đang chạy',
     maintenance: 'Bảo trì',
     broken: 'Hỏng',
@@ -105,7 +107,7 @@ export const locateAsset = async (args: { query?: string }) => {
 
     const lastSeenPlant = a.lastSeen?.plantId ? nameById.get(String(a.lastSeen.plantId)) : undefined;
     const managedPlant = nameById.get(String(a.plantId));
-    const mislocated = Boolean(a.lastSeen?.plantId && String(a.lastSeen.plantId) !== String(a.plantId));
+    const mislocated = Boolean(a.status!=='in_transit'&&(!a.lastMovementAt||a.lastSeen?.scannedAt&&a.lastSeen.scannedAt>=a.lastMovementAt)&&a.lastSeen?.plantId && String(a.lastSeen.plantId) !== String(a.plantId));
 
     const asset = {
         id: String(a._id),
@@ -124,19 +126,19 @@ export const locateAsset = async (args: { query?: string }) => {
         mislocated,
         nextMaintenanceDate: a.nextMaintenanceDate || undefined,
         activeTransfers: transfers
-            .filter((t: any) => ACTIVE_TRANSFER.includes(t.status))
+            .filter((t: any) => ACTIVE_TRANSFER.includes(t.status)&&openIds(t).includes(String(a._id)))
             .map((t: any) => ({
                 from: nameById.get(String(t.fromPlantId)) || '?',
                 to: nameById.get(String(t.toPlantId)) || '?',
                 status: t.status,
-                statusLabel: TRANSFER_STATUS_LABEL[t.status] || t.status,
+                progress:transferProgress(t),statusLabel: TRANSFER_STATUS_LABEL[t.status] || t.status,
                 transferDate: t.transferDate,
                 reason: t.reason,
             })),
         recentTransfers: transfers.map((t: any) => ({
             from: nameById.get(String(t.fromPlantId)) || '?',
             to: nameById.get(String(t.toPlantId)) || '?',
-            statusLabel: TRANSFER_STATUS_LABEL[t.status] || t.status,
+            progress:transferProgress(t),statusLabel: TRANSFER_STATUS_LABEL[t.status] || t.status,
             transferDate: t.transferDate,
         })),
     };
@@ -194,7 +196,7 @@ export const transferOrders = async (args: {
             from: nameById.get(String(t.fromPlantId)) || '?',
             to: nameById.get(String(t.toPlantId)) || '?',
             status: t.status,
-            statusLabel: TRANSFER_STATUS_LABEL[t.status] || t.status,
+            progress:transferProgress(t),statusLabel: TRANSFER_STATUS_LABEL[t.status] || t.status,
             transferDate: t.transferDate,
             reason: t.reason,
             assetCount: machines.length,

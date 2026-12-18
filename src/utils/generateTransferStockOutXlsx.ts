@@ -86,6 +86,7 @@ const getSourceAreaByAsset = (transfer: any, asset: any) => {
 };
 
 const getTransferCode = (transfer: any) =>
+    transfer.code ||
     transfer.transferCode ||
     `PXK-DC-${dayjs(transfer.createdAt || new Date()).format('YYYY')}-${String(transfer.id || '')
         .slice(-5)
@@ -136,10 +137,41 @@ export const generateTransferStockOutXlsx = async (transfer: any): Promise<Buffe
         alignment: { horizontal: 'right', vertical: 'middle' },
     });
 
-    mergeValue(ws, 'A4:J4', 'PHIẾU XUẤT KHO KIÊM ĐIỀU CHUYỂN MÁY', {
-        font: { name: FONT, size: 18, bold: true },
-        alignment: { horizontal: 'center', vertical: 'middle' },
-    });
+    const modern = transfer.workflowVersion === 2;
+    const sent = modern && transfer.sourceSnapshots.some((r: any) => r.sentAt);
+    if (modern) {
+        const lines = transfer.sourceSnapshots.filter((r: any) => (sent ? r.sentAt : !r.closedAt));
+        if (!lines.length) throw new Error('Không có máy thực xuất');
+        transfer = {
+            ...transfer,
+            sourceSnapshots: lines,
+            assets: lines.map((r: any) => ({
+                ...r,
+                id: r.assetId,
+                type: r.machineType,
+                brand: { name: r.brandName },
+                note: r.closedAt
+                    ? 'Đã hoàn về'
+                    : r.receivedAt
+                      ? 'Đã nhận: ' + r.receivedBy
+                      : sent
+                        ? 'Đang đi'
+                        : 'Dự kiến',
+            })),
+            transferDate: sent ? lines[0].sentAt : transfer.transferDate,
+            receivedBy: sent ? [...new Set(lines.map((r: any) => r.receivedBy).filter(Boolean))].join(', ') : '',
+            toArea: [...new Set(lines.map((r: any) => r.receiveArea || transfer.toArea).filter(Boolean))].join(', '),
+        };
+    }
+    mergeValue(
+        ws,
+        'A4:J4',
+        modern && !sent ? 'DỰ KIẾN ĐIỀU CHUYỂN · CHƯA XUẤT' : 'PHIẾU XUẤT KHO KIÊM ĐIỀU CHUYỂN MÁY',
+        {
+            font: { name: FONT, size: 18, bold: true },
+            alignment: { horizontal: 'center', vertical: 'middle' },
+        }
+    );
     ws.getRow(4).height = 30;
 
     const issueDate = dayjs(transfer.transferDate || transfer.createdAt || new Date());
@@ -157,11 +189,22 @@ export const generateTransferStockOutXlsx = async (transfer: any): Promise<Buffe
     const assetCount = assets.length || Number(transfer.assetIds?.length || 0) || 1;
 
     setInfo(ws, 7, 'A7:B7', 'C7:J7', 'Căn cứ lệnh điều chuyển:', getTransferCode(transfer));
-    setInfo(ws, 8, 'A8:B8', 'C8:E8', 'Cơ sở xuất:', transfer.fromPlant?.name);
-    setInfo(ws, 8, 'F8:G8', 'H8:J8', 'Cơ sở nhận:', transfer.toPlant?.name);
+    setInfo(ws, 8, 'A8:B8', 'C8:E8', 'Cơ sở xuất:', transfer.sourceName || transfer.fromPlant?.name);
+    setInfo(ws, 8, 'F8:G8', 'H8:J8', 'Cơ sở nhận:', transfer.destinationName || transfer.toPlant?.name);
     setInfo(ws, 9, 'A9:B9', 'C9:E9', 'Khu vực xuất:', transfer.fromArea || 'Chưa chỉ định');
     setInfo(ws, 9, 'F9:G9', 'H9:J9', 'Khu vực nhận:', transfer.toArea || 'Chưa chỉ định');
-    setInfo(ws, 10, 'A10:B10', 'C10:E10', 'Trạng thái lệnh:', statusLabel[transfer.status] || transfer.status);
+    setInfo(
+        ws,
+        10,
+        'A10:B10',
+        'C10:E10',
+        'Trạng thái lệnh:',
+        modern && transfer.status === 'approved'
+            ? sent
+                ? 'Đang giao nhận'
+                : 'Chờ xuất'
+            : statusLabel[transfer.status] || transfer.status
+    );
     setInfo(ws, 10, 'F10:G10', 'H10:J10', 'Số lượng máy:', assetCount);
     setInfo(ws, 11, 'A11:B11', 'C11:J11', 'Lý do xuất kho:', transfer.reason);
     setInfo(ws, 12, 'A12:B12', 'C12:J12', 'Ghi chú:', transfer.note || '-');
@@ -206,7 +249,7 @@ export const generateTransferStockOutXlsx = async (transfer: any): Promise<Buffe
             [asset.type, asset.model].filter(Boolean).join(' / '),
             asset.brand?.name || '',
             getSourceAreaByAsset(transfer, asset),
-            transfer.toArea || '',
+            asset.receiveArea || transfer.toArea || '',
             assetStatusLabel[asset.status] || asset.status || '',
             asset.note || '',
         ];
@@ -233,7 +276,9 @@ export const generateTransferStockOutXlsx = async (transfer: any): Promise<Buffe
     cell(ws, `A${currentRowIndex}`).border = border;
     ws.getRow(currentRowIndex).height = 24;
 
-    const kits = (transfer.sourceSnapshots ?? []).filter((item: any) => Array.isArray(item.kitParts));
+    const kits = (transfer.sourceSnapshots ?? []).filter(
+        (item: any) => Array.isArray(item.kitParts) && item.kitParts.length
+    );
     if (kits.length) {
         currentRowIndex += 2;
         mergeValue(ws, `A${currentRowIndex}:J${currentRowIndex}`, 'LINH KIỆN ĐI KÈM THEO BỘ', {
@@ -244,7 +289,7 @@ export const generateTransferStockOutXlsx = async (transfer: any): Promise<Buffe
             for (const part of rows) {
                 currentRowIndex++;
                 const value = part
-                    ? `${kit.machineCode}: ${part.name} · ${part.quantity} ${part.unit}`
+                    ? `${kit.machineCode}: ${part.name} · ${part.quantity} ${part.unit}${part.actual != null ? ` · Nhận ${part.actual}` : ''}${part.final != null ? ` · Sau xử lý ${part.final}` : ''}`
                     : `${kit.machineCode}: Không có linh kiện đã phân bộ đang giữ`;
                 mergeValue(ws, `A${currentRowIndex}:J${currentRowIndex}`, value, {
                     font: { name: FONT, size: 10 },

@@ -3,6 +3,13 @@ import { ITransferHistory } from '@/types/history';
 
 const TransferHistorySchema = new mongoose.Schema(
     {
+        transferId: { type: mongoose.Schema.Types.ObjectId, ref: 'Transfer' },
+        eventId: String,
+        occurredAt: Date,
+        fromArea: String,
+        toArea: String,
+        previousStatus: String,
+        nextStatus: String,
         machineId: {
             type: mongoose.Schema.Types.ObjectId,
             ref: 'Asset',

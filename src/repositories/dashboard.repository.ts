@@ -188,7 +188,7 @@ export const dashboardRepository = {
                                     { ownershipType: { $exists: false } },
                                 ],
                                 $expr: {
-                                    $eq: ['$plantId', '$$facilityId'],
+                                    $and:[{$eq:['$plantId','$facilityId']},{$ne:['$status','in_transit']}],
                                 },
                             },
                         },
@@ -564,7 +564,7 @@ export const dashboardRepository = {
                     'lastSeen.plantId': { $ne: null },
                     'lastSeen.distanceM': { $lte: AT_PLANT_RADIUS_M },
                     'lastSeen.accuracy': { $lte: MAX_ACCURACY_M },
-                    $expr: { $ne: ['$lastSeen.plantId', '$plantId'] },
+                    status:{$ne:'in_transit'},$expr:{$and:[{$ne:['$lastSeen.plantId','$plantId']},{$gte:['$lastSeen.scannedAt',{$ifNull:['$lastMovementAt',new Date(0)]}]}]},
                 },
             },
             { $sort: { 'lastSeen.scannedAt': -1 } },
@@ -594,6 +594,7 @@ export const dashboardRepository = {
         const match: Record<string, unknown> = {
             isDeleted: { $ne: true },
             $or: [{ ownershipType: ASSET_OWNERSHIP_TYPE.OWNED }, { ownershipType: { $exists: false } }],
+            status:{$ne:'in_transit'},$expr:{$gte:['$lastSeen.scannedAt',{$ifNull:['$lastMovementAt',new Date(0)]}]},
             'lastSeen.lat': { $type: 'number' },
             'lastSeen.lng': { $type: 'number' },
         };

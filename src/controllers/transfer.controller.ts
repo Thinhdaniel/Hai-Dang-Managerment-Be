@@ -37,3 +37,6 @@ export const completeTransfer = asyncHandler(async (req: Request, res: Response,
 export const cancelTransfer = asyncHandler(async (req: Request, res: Response, next: NextFunction) => {
     return await transferService.cancelTransfer(req, res, next);
 });
+
+export const moveTransfer = asyncHandler(transferService.moveTransfer);
+export const getTransferConfig = asyncHandler(transferService.getTransferConfig);

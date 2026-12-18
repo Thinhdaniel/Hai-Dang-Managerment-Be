@@ -4,14 +4,33 @@ import { authorize } from '@/middlewares/authorizationMiddleware';
 import { validateObjectId } from '@/middlewares/objectIdValidation';
 import validator from '@/middlewares/validator';
 import { transferController } from '@/controllers';
-import { createTransferSchema, rejectTransferSchema, cancelTransferSchema, completeTransferSchema } from '@/validations/transfer.validation';
+import {
+    movementSchema,
+    createTransferSchema,
+    rejectTransferSchema,
+    cancelTransferSchema,
+    completeTransferSchema,
+} from '@/validations/transfer.validation';
 import { ROLE_GROUPS } from '@/constant/permissions';
 
 const router = Router();
 
-router.use(authenticate);
+router.use(authenticate, authorize(...ROLE_GROUPS.FIELD));
+router.get('/config', transferController.getTransferConfig);
+router.patch(
+    '/:id/move',
+    authorize(...ROLE_GROUPS.MANAGEMENT),
+    validateObjectId,
+    validator(movementSchema),
+    transferController.moveTransfer
+);
 
-router.post('/', authorize(...ROLE_GROUPS.MANAGEMENT), validator(createTransferSchema), transferController.createTransfer);
+router.post(
+    '/',
+    authorize(...ROLE_GROUPS.MANAGEMENT),
+    validator(createTransferSchema),
+    transferController.createTransfer
+);
 router.get('/', transferController.getAllTransfers);
 router.get('/asset/:assetId', validateObjectId, transferController.getTransferByAsset);
 router.get('/:id/export-stock-out-xlsx', validateObjectId, transferController.exportTransferStockOutXlsx);

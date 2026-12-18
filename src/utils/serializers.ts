@@ -1,4 +1,5 @@
 import { evaluateMislocation } from '@/constant/mislocation';
+import { transferProgress } from '@/utils/transferWorkflow';
 import { BORROWING_DIRECTION, resolveBorrowingDirection } from '@/constant/borrowing';
 
 const toPlain = (value: any) => (typeof value?.toObject === 'function' ? value.toObject() : value);
@@ -27,6 +28,7 @@ const mapRole = (role?: string) => {
 };
 
 const mapAssetStatus = (status?: string) => {
+    if (status === 'in_transit' || status === 'awaiting_installation' || status === 'inspection') return status;
     if (status === 'maintenance') return 'maintenance';
     if (status === 'broken') return 'broken';
     if (status === 'borrowing') return 'borrowing';
@@ -157,7 +159,8 @@ export const serializeAsset = (input: any) => {
             : undefined;
 
     const officialPlantId = plant?.id ?? toId(asset?.plantId);
-    const mislocation = evaluateMislocation(officialPlantId, ls);
+    const previousScan = asset?.lastMovementAt && (!ls?.scannedAt || new Date(ls.scannedAt) < new Date(asset.lastMovementAt));
+    const mislocation = evaluateMislocation(officialPlantId, previousScan || asset?.status === 'in_transit' ? null : ls);
     const locationMismatch = mislocation.mismatch
         ? {
               mismatch: true as const,
@@ -186,6 +189,10 @@ export const serializeAsset = (input: any) => {
         plant,
         area: asset?.area,
         status: mapAssetStatus(asset?.status),
+        hasOpenTransfer: Boolean(asset?.transferLock),
+        lastMovementAt: toIso(asset?.lastMovementAt),
+        pendingInstallTransferId: toId(asset?.pendingInstallTransferId),
+        installedAt: toIso(asset?.installedAt),
         ownershipType: mapAssetOwnershipType(asset?.ownershipType),
         purchaseDate: toIso(asset?.purchaseDate),
         purchasePrice: asset?.purchasePrice,
@@ -316,6 +323,7 @@ export const serializeTransfer = (input: any) => {
             : undefined;
     const sourceSnapshots = Array.isArray(transfer?.sourceSnapshots)
         ? transfer.sourceSnapshots.map((item: any) => ({
+              ...item,
               assetId: toId(item?.assetId),
               plantId: toId(item?.plantId),
               area: item?.area,
@@ -323,6 +331,9 @@ export const serializeTransfer = (input: any) => {
               name: item?.name,
               kitParts: Array.isArray(item?.kitParts)
                   ? item.kitParts.map((part: any) => ({
+                        id: part.id,
+                        actual: part.actual,
+                        final: part.final,
                         name: part.name,
                         unit: part.unit,
                         quantity: part.quantity,
@@ -333,6 +344,17 @@ export const serializeTransfer = (input: any) => {
 
     return {
         id: toId(transfer),
+        code: transfer?.code,
+        sourceName: transfer?.sourceName ?? fromPlant?.name,
+        destinationName: transfer?.destinationName ?? toPlant?.name,
+        unallocated: transfer?.unallocated ?? [],
+        workflowVersion: transfer?.workflowVersion ?? 1,
+        revision: transfer?.revision ?? 0,
+        purpose: transfer?.purpose,
+        expectedAt: toIso(transfer?.expectedAt),
+        progress: transferProgress(transfer),
+        openAssetIds: transfer?.openAssetIds?.map(String),
+        events: transfer?.events?.map(({ digest, ...event }:any)=>event) ?? [],
         assetId: asset?.id ?? toId(transfer?.assetId),
         asset,
         assetIds: assets.length

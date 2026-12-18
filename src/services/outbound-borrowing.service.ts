@@ -1,3 +1,4 @@
+import {openTransferFilter} from '@/utils/transferWorkflow';
 import mongoose from 'mongoose';
 import { NextFunction, Request, Response } from 'express';
 import { StatusCodes } from 'http-status-codes';
@@ -172,12 +173,8 @@ export const addOutboundBorrowingAssets = async (req: Request, res: Response, ne
                 throw new DuplicateError(`May da co giao dich muon/cho muon dang mo: ${duplicateCodes}`);
             }
 
-            const openTransfer = await Transfer.findOne({
-                status: { $in: OPEN_TRANSFER_STATUSES },
-                isDeleted: { $ne: true },
-                $or: [{ assetId: { $in: requestedIds } }, { assetIds: { $in: requestedIds } }],
-            })
-                .select('assetId assetIds')
+            const openTransfer = await Transfer.findOne(openTransferFilter(requestedIds))
+                .select('assetId assetIds openAssetIds')
                 .session(session);
             if (openTransfer) throw new BadRequestError('Co may dang nam trong lenh dieu chuyen chua hoan tat');
 
@@ -460,11 +457,7 @@ export const confirmOutboundHandover = async (req: Request, res: Response, next:
                 .map((item) => toId(item.assetId))
                 .filter((value): value is string => Boolean(value));
 
-            const openTransfer = await Transfer.findOne({
-                status: { $in: OPEN_TRANSFER_STATUSES },
-                isDeleted: { $ne: true },
-                $or: [{ assetId: { $in: affectedAssetIds } }, { assetIds: { $in: affectedAssetIds } }],
-            })
+            const openTransfer = await Transfer.findOne(openTransferFilter(affectedAssetIds))
                 .select('_id')
                 .session(session);
             if (openTransfer) {

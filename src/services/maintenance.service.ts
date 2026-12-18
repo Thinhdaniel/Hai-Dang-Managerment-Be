@@ -1,3 +1,4 @@
+import {openTransferFilter} from '@/utils/transferWorkflow';
 import { ASSET_OWNERSHIP_TYPE, ASSET_STATUS } from '@/constant/assetStatus';
 import { BadRequestError, NotFoundError } from '@/errors/customError';
 import { emitToAll } from '@/lib/socket';
@@ -355,11 +356,7 @@ export const createMaintenance = async (req: Request, res: Response, next: NextF
         throw new BadRequestError('Cac may trong cung mot phieu bao tri phai thuoc cung mot co so');
     }
 
-    const approvedTransfer = await Transfer.findOne({
-        $or: [{ assetId: { $in: requestedIds } }, { assetIds: { $in: requestedIds } }],
-        status: 'approved',
-        isDeleted: { $ne: true },
-    });
+    const approvedTransfer = await Transfer.findOne(openTransferFilter(requestedIds));
     if (approvedTransfer) {
         throw new BadRequestError('Co thiet bi dang trong qua trinh dieu chuyen, khong the tao phieu bao tri');
     }

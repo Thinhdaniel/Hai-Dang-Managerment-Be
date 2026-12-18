@@ -1,3 +1,5 @@
+import Transfer from '@/models/Transfer';
+import {openTransferFilter} from '@/utils/transferWorkflow';
 import {
     ASSET_DISPOSAL_BATCH_STATUS,
     ASSET_DISPOSAL_ITEM_STATUS,
@@ -278,6 +280,7 @@ const addAssetToBatch = async (asset: any, batch: any, req: Request, overrides: 
     if (asset.ownershipType && asset.ownershipType !== ASSET_OWNERSHIP_TYPE.OWNED) {
         throw new BadRequestError('May muon/thue khong duoc dua vao quy trinh thanh ly tai san cong ty');
     }
+    if(asset.transferLock||asset.status==='in_transit'||await Transfer.exists(openTransferFilter([asset._id])))throw new BadRequestError('Máy đang điều chuyển, chưa thể thanh lý.');
     assertAssetBelongsToBatchPlant(asset, batch);
     if (
         [ASSET_STATUS.LOANED_OUT, ASSET_STATUS.DISPOSED, ASSET_STATUS.RETURNED_TO_PARTNER].includes(
@@ -319,13 +322,17 @@ const addAssetToBatch = async (asset: any, batch: any, req: Request, overrides: 
     const item = await AssetDisposalItem.create(buildAssetItemPayload(asset, batch, req, overrides));
 
     if (asset.status !== ASSET_STATUS.PENDING_DISPOSAL) {
-        const updatedAsset = await Asset.findByIdAndUpdate(
-            asset._id,
+        const updatedAsset = await Asset.findOneAndUpdate(
+            {_id:asset._id,transferLock:null,status:asset.status},
             { status: ASSET_STATUS.PENDING_DISPOSAL, statusNote: trim(overrides.note), updatedBy: req.userId },
             { returnDocument: 'after' }
         )
             .populate('brandId')
             .populate('plantId');
+        if(!updatedAsset){
+            await AssetDisposalItem.deleteOne({_id:item._id});
+            throw new DuplicateError('Máy đã thay đổi, vui lòng kiểm tra lại.');
+        }
         broadcastAssetChange(updatedAsset, 'disposal-pending', ['status', 'statusNote']);
     }
 

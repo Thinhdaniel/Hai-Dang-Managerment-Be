@@ -144,7 +144,7 @@ export const createStocktakeSession = async (req: Request, res: Response, next: 
     const proposalAssets = proposalAssetIds.length
         ? await Asset.find({
               _id: { $in: proposalAssetIds },
-              plantId: req.body.plantId,
+              plantId: req.body.plantId,transferLock:null,
               isDeleted: { $ne: true },
           }).select('machineCode name floorPos updatedAt')
         : [];
@@ -423,7 +423,7 @@ export const reviewStocktakePositionProposals = async (req: Request, res: Respon
                                   $or: [{ 'floorPos.x': { $exists: false } }, { 'floorPos.y': { $exists: false } }],
                               };
                     const updated = await Asset.findOneAndUpdate(
-                        {
+                        {transferLock:null,
                             _id: proposal.assetId,
                             plantId: session.plantId,
                             isDeleted: { $ne: true },
