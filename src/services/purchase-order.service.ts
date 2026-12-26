@@ -1,4 +1,7 @@
 import { BadRequestError, NotFoundError } from '@/errors/customError';
+import { appendReceipt, isExpressLine, lineReceipts, money, returnLineIndex, validQuantity } from './material-ledger';
+import ReturnRecord from '@/models/ReturnRecord';
+import { purchaseUnits, stockQuantity } from './material-policy';
 import InventoryStock from '@/models/InventoryStock';
 import Material from '@/models/Material';
 import PurchaseOrder from '@/models/PurchaseOrder';
@@ -132,6 +135,9 @@ const applyReceiptStock = async ({
     note: string;
     session: mongoose.ClientSession;
 }) => {
+    if (item.catalogStatus === 'ignored') {
+        return { applied: false, reason: item.inventorySkipReason || 'ignored', materialId: item.materialId };
+    }
     const material = await resolveMaterialForReceipt(item, session);
     if (!material) {
         return { applied: false, reason: 'not_catalog_item', materialId: null };
@@ -142,13 +148,15 @@ const applyReceiptStock = async ({
     }
 
     const materialId = (material as any)._id;
+    Object.assign(item, purchaseUnits(material, item));
+    const stockQty = stockQuantity(item, quantity);
 
     const existing = await (InventoryStock as any)
         .findOne({ materialId, plantId, isDeleted: { $ne: true } })
         .session(session);
 
     const stockBefore = Number(existing?.currentStock ?? 0);
-    const stockAfter = stockBefore + quantity;
+    const stockAfter = Number((stockBefore + stockQty).toFixed(6));
 
     if (existing) {
         await (InventoryStock as any).updateOne(
@@ -167,7 +175,7 @@ const applyReceiptStock = async ({
                 materialId,
                 materialName: item.materialName,
                 plantId,
-                quantity,
+                quantity: stockQty,
                 stockBefore,
                 stockAfter,
                 relatedId: order._id,
@@ -272,8 +280,7 @@ const upsertShortageForItem = async ({
     }
 
     const quantityResolved = Number(existing?.quantityResolved ?? 0);
-    const status =
-        quantityResolved <= 0 ? 'outstanding' : quantityResolved < quantityMissing ? 'partially_settled' : 'settled';
+    const status = quantityResolved > 0 ? 'partially_settled' : 'outstanding';
     const payload = {
         originalPurchaseOrderId: order._id,
         originalPurchaseOrderCode: order.orderCode,
@@ -283,7 +290,7 @@ const upsertShortageForItem = async ({
         materialId: item.materialId || undefined,
         materialName: item.materialName || '',
         unit: item.unit || '',
-        quantityMissing,
+        quantityMissing: money(quantityMissing + quantityResolved),
         status,
     };
 
@@ -297,30 +304,50 @@ const upsertShortageForItem = async ({
 };
 
 const syncOriginalOrderAfterShortageResolution = async ({
-    shortage,
-    quantity,
-    session,
+    shortage, quantity, session, delivery, at, performedBy,
 }: {
     shortage: any;
     quantity: number;
     session: mongoose.ClientSession;
+    delivery: any;
+    at: Date;
+    performedBy?: string;
 }) => {
     const originalOrder = await PurchaseOrder.findOne({
         _id: shortage.originalPurchaseOrderId,
         isDeleted: { $ne: true },
     }).session(session);
-    if (!originalOrder) return;
+    if (!originalOrder || originalOrder.status === 'cancelled' ||
+        String(originalOrder._id) === String(delivery._id) ||
+        !getOrderPlantId(originalOrder).equals(getOrderPlantId(delivery))) {
+        throw new BadRequestError('Đơn bù phải khác đơn gốc và cùng kho nhận');
+    }
+    const supplierId = toId(shortage.supplierId) || toId(originalOrder.supplierId);
+    if (!supplierId || !delivery.items.some((row: any) =>
+        !isCancelledItem(row) && (toId(row.supplierId) || toId(delivery.supplierId)) === supplierId)) {
+        throw new BadRequestError('Hàng bù phải thuộc nhà cung cấp của đơn nhận');
+    }
 
     const items = [...((originalOrder as any).items ?? [])].map((item: any) =>
         typeof item.toObject === 'function' ? item.toObject() : item
     );
     const index = Number(shortage.originalItemIndex);
-    if (index < 0 || index >= items.length) return;
+    if (!items[index] || isCancelledItem(items[index])) throw new BadRequestError('Dòng hàng bù không hợp lệ');
 
     const item = { ...items[index] };
     const ordered = Number(item.quantityOrdered ?? 0);
     const currentReceived = Number(item.quantityReceived ?? 0);
-    item.quantityReceived = Math.min(ordered, currentReceived + quantity);
+    if (money(currentReceived + quantity) > ordered) throw new BadRequestError('Vượt số lượng thiếu trên đơn gốc');
+    const result = await applyReceiptStock({
+        item, quantity, plantId: getOrderPlantId(originalOrder), order: originalOrder, performedBy,
+        note: 'Hàng bù qua đơn ' + delivery.orderCode, session,
+    });
+    appendReceipt(originalOrder, item, quantity, at);
+    item.quantityReceived = money(currentReceived + quantity);
+    if (result.applied) item.quantityInventoried = money(Number(item.quantityInventoried || 0) + quantity);
+    item.inventoryStatus = item.quantityInventoried >= item.quantityReceived ? 'applied' :
+        item.catalogStatus === 'ignored' || result.reason === 'material_not_tracked' ? 'skipped' : 'pending';
+    item.inventorySkipReason = result.reason;
     item.quantityMissing = Math.max(0, Number((ordered - item.quantityReceived).toFixed(2)));
     item.receiveStatus =
         item.quantityReceived <= 0 ? 'pending' : item.quantityMissing > 0 ? 'partially_received' : 'received';
@@ -549,6 +576,11 @@ export const createPurchaseOrder = async (req: Request, res: Response, next: Nex
         .select('name')
         .lean();
     const plantNameMap = new Map(plantDocs.map((p: any) => [String(p._id), p.name as string]));
+    const catalog = await Material.find({
+        _id: { $in: requests.flatMap((r: any) => r.items.map((i: any) => toId(i.materialId)).filter(Boolean)) },
+        isDeleted: { $ne: true },
+    }).select('unit purchasePack').lean();
+    const unitById = new Map(catalog.map((m) => [String(m._id), m]));
 
     // Gá»™p items
     const items: any[] = [];
@@ -560,6 +592,7 @@ export const createPurchaseOrder = async (req: Request, res: Response, next: Nex
             const itemPlantName = itemPlantId ? plantNameMap.get(itemPlantId) || prPlantName : prPlantName;
             const quantityRequested = item.quantityRequested ?? 0;
             const quantityOrdered = item.quantityOrdered ?? item.quantityRequested ?? 0;
+            const material = unitById.get(toId(item.materialId) || '');
             items.push(
                 calcItem({
                     purchaseRequestId: req_._id,
@@ -582,7 +615,7 @@ export const createPurchaseOrder = async (req: Request, res: Response, next: Nex
                     ],
                     materialId: item.materialId || undefined,
                     materialName: item.materialName || '',
-                    unit: item.unit || '',
+                    ...(material ? purchaseUnits(material, item) : { unit: item.unit || '' }),
                     quantityRequested,
                     quantityOrdered,
                     quantityReceived: item.quantityReceived ?? 0,
@@ -702,7 +735,8 @@ export const updatePurchaseOrder = async (req: Request, res: Response, next: Nex
         supplierName: orderSupplier.supplierName,
         ...totals,
         ...(note !== undefined ? { note: note?.trim() || undefined } : {}),
-    });
+    }, undefined, order.updatedAt);
+    if (!updated) throw new BadRequestError('Đơn hàng đã thay đổi, vui lòng tải lại');
 
     return res.status(StatusCodes.OK).json(
         customResponse({
@@ -855,8 +889,10 @@ export const confirmPurchaseOrder = async (req: Request, res: Response, next: Ne
                     orderedBy: req.userId,
                     orderedAt: new Date(),
                 },
-                session
+                session,
+                order.updatedAt
             );
+            if (!updated) throw new BadRequestError('Đơn hàng đã thay đổi, vui lòng tải lại');
 
             await PurchaseRequest.updateMany(
                 { _id: { $in: (order as any).purchaseRequestIds }, isDeleted: { $ne: true } },
@@ -879,16 +915,8 @@ export const confirmPurchaseOrder = async (req: Request, res: Response, next: Ne
 };
 
 export const receivePurchaseOrder = async (req: Request, res: Response, next: NextFunction) => {
-    const order = await purchaseOrderRepository.findById(String(req.params.id));
-    if (!order) throw new NotFoundError('Khong tim thay don dat hang');
-    ensureOrderMutationScope(req, order);
-
-    const currentStatus = getEffectiveOrderStatus(order);
-    if (!['confirmed', 'ordered', 'partially_received'].includes(currentStatus)) {
-        throw new BadRequestError(`Khong the nhan hang o trang thai: ${currentStatus}`);
-    }
-
-    const receivingPlantId = getOrderPlantId(order);
+    const at = req.body.receivedAt ? new Date(req.body.receivedAt) : new Date();
+    if (!Number.isFinite(at.getTime())) throw new BadRequestError('Ngày nhận không hợp lệ');
     const receiptItems = Array.isArray(req.body.items) ? req.body.items : [];
     const shortageAllocations = Array.isArray(req.body.shortageAllocations) ? req.body.shortageAllocations : [];
     const receiptScanId = req.body.receiptScanId;
@@ -900,15 +928,26 @@ export const receivePurchaseOrder = async (req: Request, res: Response, next: Ne
     const session = await mongoose.startSession();
     session.startTransaction();
     try {
-        const items = [...((order as any).items ?? [])].map((item: any) =>
-            typeof item.toObject === 'function' ? item.toObject() : item
-        );
+        const order = await PurchaseOrder.findOne({ _id: req.params.id, isDeleted: { $ne: true } }).session(session).lean();
+        if (!order) throw new NotFoundError('Khong tim thay don dat hang');
+        ensureOrderMutationScope(req, order);
+        const currentStatus = getEffectiveOrderStatus(order);
+        if (!['confirmed', 'ordered', 'partially_received'].includes(currentStatus)) {
+            throw new BadRequestError('Đơn không còn ở trạng thái cho phép nhận');
+        }
+        const receivingPlantId = getOrderPlantId(order);
+        if (req.body.requestId && order.receiptKeys?.includes(req.body.requestId)) {
+            throw new BadRequestError('Lần nhận này đã được ghi nhận, vui lòng tải lại');
+        }
+        const items: any[] = order.items.map((item) => ({ ...item, receipts: lineReceipts(order, item) }));
+        const seen = new Set<number>();
 
         for (const receiptItem of receiptItems) {
             const index = Number(receiptItem.index);
-            if (index < 0 || index >= items.length) {
-                throw new BadRequestError(`Dong nhan hang ${index} khong hop le`);
+            if (!Number.isInteger(index) || index < 0 || index >= items.length || seen.has(index)) {
+                throw new BadRequestError('Dòng nhận hàng không hợp lệ hoặc bị lặp');
             }
+            seen.add(index);
 
             if (isCancelledItem(items[index])) {
                 throw new BadRequestError(`Dong "${items[index].materialName}" da huy, khong the nhan hang`);
@@ -920,13 +959,15 @@ export const receivePurchaseOrder = async (req: Request, res: Response, next: Ne
             const item = { ...items[index] };
             const ordered = Number(item.quantityOrdered ?? item.quantityRequested ?? 0);
             const alreadyReceived = Number(item.quantityReceived ?? 0);
-            const remaining = Math.max(0, ordered - alreadyReceived);
+            const remaining = money(ordered - alreadyReceived);
 
             if (quantity > remaining) {
                 throw new BadRequestError(`So luong nhan cua "${item.materialName}" vuot qua so luong con lai`);
             }
 
             if (quantity > 0) {
+                validQuantity(quantity);
+                appendReceipt(order, item, quantity, at);
                 const inventoryResult = await applyReceiptStock({
                     item,
                     quantity,
@@ -939,10 +980,11 @@ export const receivePurchaseOrder = async (req: Request, res: Response, next: Ne
                 if (inventoryResult.applied) {
                     item.materialId = item.materialId || inventoryResult.materialId;
                     item.quantityInventoried = Number((Number(item.quantityInventoried ?? 0) + quantity).toFixed(2));
-                    item.inventoryStatus = 'applied';
+                    item.inventoryStatus = item.quantityInventoried >= money(alreadyReceived + quantity) ? 'applied' : 'pending';
                     item.inventorySkipReason = undefined;
                 } else {
-                    item.inventoryStatus = inventoryResult.reason === 'material_not_tracked' ? 'skipped' : 'pending';
+                    item.inventoryStatus = item.catalogStatus === 'ignored' || inventoryResult.reason === 'material_not_tracked'
+                        ? 'skipped' : 'pending';
                     item.inventorySkipReason = inventoryResult.reason;
                 }
             }
@@ -970,20 +1012,12 @@ export const receivePurchaseOrder = async (req: Request, res: Response, next: Ne
                 throw new NotFoundError('Khong tim thay no hang nha cung cap');
             }
 
-            const outstanding = Number(shortage.quantityMissing ?? 0) - Number(shortage.quantityResolved ?? 0);
+            const outstanding = money(Number(shortage.quantityMissing ?? 0) - Number(shortage.quantityResolved ?? 0));
             if (quantity > outstanding) {
                 throw new BadRequestError(`So luong bu cho "${shortage.materialName}" vuot qua so luong con no`);
             }
 
-            await applyReceiptStock({
-                item: shortage,
-                quantity,
-                plantId: receivingPlantId,
-                order,
-                performedBy: req.userId,
-                note: `Hang bu cho don ${shortage.originalPurchaseOrderCode || ''}`,
-                session,
-            });
+            validQuantity(quantity);
 
             shortage.quantityResolved = Number((Number(shortage.quantityResolved ?? 0) + quantity).toFixed(2));
             shortage.status =
@@ -1002,7 +1036,7 @@ export const receivePurchaseOrder = async (req: Request, res: Response, next: Ne
             } as any);
             await shortage.save({ session });
 
-            await syncOriginalOrderAfterShortageResolution({ shortage, quantity, session });
+            await syncOriginalOrderAfterShortageResolution({ shortage, quantity, session, at, delivery: order, performedBy: req.userId });
         }
 
         const nextStatus = getOrderReceiveStatus(items, currentStatus);
@@ -1013,7 +1047,8 @@ export const receivePurchaseOrder = async (req: Request, res: Response, next: Ne
                     items,
                     status: nextStatus,
                     receivedBy: req.userId,
-                    receivedAt: req.body.receivedAt ? new Date(req.body.receivedAt) : new Date(),
+                    receivedAt: at,
+                    ...(req.body.requestId ? { receiptKeys: [...(order.receiptKeys || []), req.body.requestId] } : {}),
                 },
             },
             { session }
@@ -1024,7 +1059,7 @@ export const receivePurchaseOrder = async (req: Request, res: Response, next: Ne
                 {
                     _id: receiptScanId,
                     purchaseOrderId: (order as any)._id,
-                    status: { $in: ['preview', 'applied'] },
+                    status: 'preview',
                 },
                 {
                     $set: {
@@ -1100,11 +1135,12 @@ export const deletePurchaseOrder = async (req: Request, res: Response, next: Nex
     const session = await mongoose.startSession();
     try {
         await session.withTransaction(async () => {
-            await PurchaseOrder.updateOne(
-                { _id: (order as any)._id },
+            const removed = await PurchaseOrder.updateOne(
+                { _id: order._id, updatedAt: order.updatedAt, status: 'draft', orderedAt: null, isDeleted: { $ne: true } },
                 { $set: { isDeleted: true, deletedAt: new Date(), status: 'cancelled', cancelledBy: req.userId } },
                 { session }
             );
+            if (!removed.matchedCount) throw new BadRequestError('Đơn hàng đã thay đổi, vui lòng tải lại');
             await PurchaseRequest.updateMany(
                 { _id: { $in: (order as any).purchaseRequestIds } },
                 { $set: { status: 'approved' } },
@@ -1135,7 +1171,21 @@ const getMutableOrderItem = (order: any, indexParam: string) => {
         typeof item.toObject === 'function' ? item.toObject() : item
     );
 
+    if (isCancelledItem(items[index]) || isExpressLine(order, items[index])) {
+        throw new BadRequestError('Không thể cập nhật tồn cho dòng đã hủy hoặc xuất thẳng');
+    }
     return { index, items, item: { ...items[index] } };
+};
+
+// A catalog change must never re-import the gross quantity of an already credited line.
+const guardCatalogLink = async (order: any, index: number, session: mongoose.ClientSession) => {
+    if (!order.items[index].quantityReceived) return;
+    const credits = await ReturnRecord.find({ purchaseOrderId: order._id, isDeleted: { $ne: true } })
+        .select('items').session(session).lean();
+    if (credits.some((credit) => credit.items.some((row) => {
+        const source = returnLineIndex(order.items, row);
+        return source === index || source < 0;
+    }))) throw new BadRequestError('Đã có phiếu trả NCC, cần đối chiếu trước khi liên kết vật tư');
 };
 
 const ensureOrderMutationScope = (req: Request, order: any) => {
@@ -1166,7 +1216,7 @@ const syncPurchaseRequestCatalogItem = async ({
             $set: {
                 'items.$.materialId': material._id,
                 'items.$.materialName': material.name,
-                'items.$.unit': material.unit,
+                'items.$.unit': item.unit || material.unit,
                 'items.$.catalogStatus': 'matched',
             },
         },
@@ -1195,9 +1245,13 @@ export const linkPurchaseOrderItemMaterial = async (req: Request, res: Response,
             if (!material) throw new NotFoundError('Khong tim thay vat tu');
 
             const { index, items, item } = getMutableOrderItem(order, String(req.params.index));
+            await guardCatalogLink(order, index, session);
+            if (Number(item.quantityInventoried) > 0 && String(item.materialId) !== String(material._id)) {
+                throw new BadRequestError('Không thể đổi mã vật tư đã nhập kho');
+            }
+            Object.assign(item, purchaseUnits(material, String(item.materialId) === String(material._id) ? item : { unit: item.unit }));
             item.materialId = material._id;
             item.materialName = material.name;
-            item.unit = material.unit;
             item.catalogStatus = 'matched';
             item.inventorySkipReason = undefined;
             await syncPurchaseRequestCatalogItem({ item: items[index], material, session });
@@ -1235,6 +1289,8 @@ export const createMaterialForPurchaseOrderItem = async (req: Request, res: Resp
             ensureOrderMutationScope(req, order);
 
             const { index, items, item } = getMutableOrderItem(order, String(req.params.index));
+            await guardCatalogLink(order, index, session);
+            if (item.quantityInventoried > 0) throw new BadRequestError('Không thể đổi mã vật tư đã nhập kho');
             const code = req.body.code?.trim();
             if (code) {
                 const duplicated = await Material.findOne({ code, isDeleted: { $ne: true } }).session(session);
@@ -1263,9 +1319,9 @@ export const createMaterialForPurchaseOrderItem = async (req: Request, res: Resp
                 { session }
             ).then((rows) => rows[0]);
 
+            Object.assign(item, purchaseUnits(material, { unit: item.unit }));
             item.materialId = material._id;
             item.materialName = material.name;
-            item.unit = material.unit;
             item.catalogStatus = 'matched';
             item.inventorySkipReason = undefined;
             await syncPurchaseRequestCatalogItem({ item: items[index], material, session });
@@ -1296,12 +1352,14 @@ export const ignorePurchaseOrderItemInventory = async (req: Request, res: Respon
     ensureOrderMutationScope(req, order);
 
     const { index, items, item } = getMutableOrderItem(order, String(req.params.index));
+    if (item.quantityInventoried > 0) throw new BadRequestError('Không thể bỏ quản tồn sau khi đã nhập kho');
     item.catalogStatus = 'ignored';
     item.inventoryStatus = 'skipped';
     item.inventorySkipReason = req.body.reason?.trim() || 'ignored';
     items[index] = item;
 
-    const updated = await purchaseOrderRepository.updateById(String(req.params.id), { items });
+    const updated = await purchaseOrderRepository.updateById(String(req.params.id), { items }, undefined, order.updatedAt);
+    if (!updated) throw new BadRequestError('Đơn hàng đã thay đổi, vui lòng tải lại');
 
     return res.status(StatusCodes.OK).json(
         customResponse({

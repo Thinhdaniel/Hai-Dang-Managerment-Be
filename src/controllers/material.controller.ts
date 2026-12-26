@@ -1,7 +1,10 @@
 import * as materialService from '@/services/material.service';
+import { executiveReport } from '@/services/material-executive';
 import * as materialCostTypeService from '@/services/ai-material-cost-type.service';
 import asyncHandler from '@/utils/asyncHandler';
 import { NextFunction, Request, Response } from 'express';
+
+export const getExecutiveReport = asyncHandler(executiveReport);
 
 export const getAllMaterials = asyncHandler(async (req: Request, res: Response, next: NextFunction) => {
     return await materialService.getAllMaterials(req, res, next);

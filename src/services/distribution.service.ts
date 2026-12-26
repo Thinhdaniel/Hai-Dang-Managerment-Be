@@ -2,11 +2,15 @@
 import DistributionRecord from '@/models/DistributionRecord';
 import InventoryStock from '@/models/InventoryStock';
 import Material from '@/models/Material';
+import MaterialUsageCampaign from '@/models/MaterialUsageCampaign';
+import MaterialCustodyAssignment from '@/models/MaterialCustodyAssignment';
 import StockTransaction from '@/models/StockTransaction';
+import { issuePeriodFilter, reportBound } from './material-ledger';
+import { issuePolicyOf, sameUnit } from './material-policy';
 import PurchaseRequest from '@/models/PurchaseRequest';
 import SupplyShortage from '@/models/SupplyShortage';
 import { distributionRepository } from '@/repositories/distribution.repository';
-import { generateDocumentCode, getUserPlantId, isManagerRole, toId } from '@/services/material-workflow.helpers';
+import { generateDocumentCode, getUserPlantId, requireUserPlantId, isManagerRole, toId } from '@/services/material-workflow.helpers';
 import { notifyAdmins, notifyUser, getActorName } from '@/services/notification.helper';
 import { appendWorkflowSystemMessage } from '@/services/chat.service';
 import { getMaterialsMap } from '@/services/material-domain.helpers';
@@ -20,15 +24,20 @@ import mongoose from 'mongoose';
 import { NextFunction, Request, Response } from 'express';
 import { StatusCodes } from 'http-status-codes';
 
-const buildDistributionFilter = (query: Request['query'], req: Request) => {
+const buildDistributionFilter = async (query: Request['query'], req: Request) => {
     const conditions: Record<string, any>[] = [{ isDeleted: { $ne: true } }];
 
     const regex = buildSearchRegex(query.search, { flexibleWhitespace: true });
 
     if (regex) {
+        const campaigns = await MaterialUsageCampaign.find({
+            $or: [{ itemCode: regex }, { campaignCode: regex }],
+        }).distinct('_id');
         conditions.push({
             $or: [
                 { distributionCode: regex },
+                { holderName: regex },
+                { usageCampaignId: { $in: campaigns } },
                 { note: regex },
                 { requesterName: regex },
                 { targetDepartment: regex },
@@ -55,16 +64,7 @@ const buildDistributionFilter = (query: Request['query'], req: Request) => {
     }
 
     if (query.startDate || query.endDate) {
-        const createdAt: Record<string, any> = {};
-        if (query.startDate) {
-            createdAt.$gte = new Date(String(query.startDate));
-        }
-        if (query.endDate) {
-            const endDate = new Date(String(query.endDate));
-            endDate.setHours(23, 59, 59, 999);
-            createdAt.$lte = endDate;
-        }
-        conditions.push({ createdAt });
+        conditions.push(issuePeriodFilter({ startDate: reportBound(query.startDate), endDate: reportBound(query.endDate, true) }));
     }
 
     if (query.supplyRequestId) {
@@ -95,7 +95,7 @@ const ensureDistributionAccess = (req: Request, distribution: any) => {
 
 const getRequestedQuantity = (item: any) => Number(item?.quantityApproved ?? item?.quantityRequested ?? 0);
 
-const buildDistributionRecordItems = async (items: any[], session?: mongoose.ClientSession) => {
+const buildDistributionRecordItems = async (items: any[], session?: mongoose.ClientSession, quickIssue = false) => {
     const materialIds = Array.from(
         new Set((items ?? []).map((item: any) => toId(item.materialId)).filter(Boolean))
     ) as string[];
@@ -107,6 +107,14 @@ const buildDistributionRecordItems = async (items: any[], session?: mongoose.Cli
         const catalogStatus = item.catalogStatus || (material ? 'matched' : 'unmatched');
 
         const qty = Number(item.quantity ?? 0);
+        if (quickIssue) {
+            if (!material || material.trackInventory === false || item.issuePolicy !== issuePolicyOf(material)) {
+                throw new BadRequestError('Danh mục vật tư đã thay đổi, hãy tải lại trước khi cấp');
+            }
+            if (qty <= 0 || Number(qty.toFixed(6)) !== qty) {
+                throw new BadRequestError('Số lượng cấp phải dương và có tối đa 6 chữ số thập phân');
+            }
+        }
         const fulfillmentStatus =
             item.fulfillmentStatus === 'not_supplied' || qty === 0 ? 'not_supplied' : item.fulfillmentStatus;
 
@@ -116,10 +124,17 @@ const buildDistributionRecordItems = async (items: any[], session?: mongoose.Cli
 
         const materialName = material?.name || item.materialName?.trim();
         const unit = item.unit?.trim() || material?.unit;
+        if (material && qty > 0 && !sameUnit(unit, material.unit)) {
+            throw new BadRequestError('Cấp ' + material.name + ' theo đơn vị tồn: ' + material.unit);
+        }
+        if (material?.purchasePack && !Number.isSafeInteger(qty)) {
+            throw new BadRequestError('Số lượng cấp phải là số nguyên theo đơn vị tồn');
+        }
         if (!materialName) throw new BadRequestError(`Dong ${idx + 1}: ten vat tu khong duoc de trong`);
         if (!unit) throw new BadRequestError(`Dong ${idx + 1}: don vi tinh khong duoc de trong`);
 
         if (qty < 0) throw new BadRequestError(`Item ${idx + 1}: so luong cap phat khong hop le`);
+        if (qty > 0 && fulfillmentStatus === 'not_supplied') throw new BadRequestError('Dòng không cấp phải có số lượng bằng 0');
         if (qty === 0 && fulfillmentStatus !== 'not_supplied') {
             throw new BadRequestError(`Item ${idx + 1}: so luong cap phat phai lon hon 0 hoac danh dau khong cap duoc`);
         }
@@ -167,6 +182,7 @@ const buildDistributionRecordItems = async (items: any[], session?: mongoose.Cli
             adjustReason: item.adjustReason?.trim() || undefined,
             note: item.note?.trim() || undefined,
             reuseTrackingMode: material?.reuseTrackingMode ?? 'none',
+            issuePolicy: issuePolicyOf(material),
         };
     });
 };
@@ -400,6 +416,9 @@ const exportDistributionItemStock = async ({
         throw new NotFoundError(`Khong tim thay vat tu "${plain.materialName || materialIdValue}"`);
     }
 
+    if ((plain.unit && !sameUnit(plain.unit, material.unit)) || (material.purchasePack && !Number.isSafeInteger(qty))) {
+        throw new BadRequestError('Kiểm tra số lượng cấp ' + material.name + ' theo đơn vị tồn: ' + material.unit);
+    }
     if (plain.catalogStatus === 'ignored' || (material as any).trackInventory === false) {
         return {
             ...plain,
@@ -428,9 +447,10 @@ const exportDistributionItemStock = async ({
         );
     }
 
+    const stockAfter = Number((stockBefore - qty).toFixed(6));
     await (InventoryStock as any).updateOne(
         { _id: stock._id },
-        { $set: { currentStock: stockBefore - qty } },
+        { $set: { currentStock: stockAfter } },
         { session }
     );
 
@@ -443,7 +463,7 @@ const exportDistributionItemStock = async ({
                 plantId: plantObjectId,
                 quantity: -qty,
                 stockBefore,
-                stockAfter: stockBefore - qty,
+                stockAfter,
                 relatedId: recordId,
                 relatedType: 'distribution',
                 performedBy,
@@ -464,7 +484,7 @@ const exportDistributionItemStock = async ({
 };
 
 export const getAllDistributionRecords = async (req: Request, res: Response, next: NextFunction) => {
-    const filter = buildDistributionFilter(req.query, req);
+    const filter = await buildDistributionFilter(req.query, req);
     const { page, limit, skip } = getPagination(req.query as Record<string, any>);
     const sort = String(req.query.sort || '-createdAt')
         .split(',')
@@ -689,6 +709,57 @@ export const createCompensationDistributionRecord = async (req: Request, res: Re
     );
 };
 
+export const getQuickIssueOptions = async (req: Request, res: Response) => {
+    const plantId = requireUserPlantId(req);
+    // Limit history, not the available catalog. Prices are suggestions, never automatic valuations.
+    const [stocks, history] = await Promise.all([
+        InventoryStock.find().where('plantId').equals(plantId).where('currentStock').gt(0).where('isDeleted').ne(true)
+            .select('materialId currentStock')
+            .populate<{ materialId: Pick<InstanceType<typeof Material>,
+                '_id' | 'code' | 'name' | 'unit' | 'issuePolicy' | 'reuseTrackingMode' | 'purchasePack'> | null }>({
+                path: 'materialId',
+                match: { isDeleted: { $ne: true }, isActive: { $ne: false }, trackInventory: { $ne: false } },
+                select: 'code name unit issuePolicy reuseTrackingMode purchasePack',
+            })
+            .lean(),
+        DistributionRecord.find({
+            fromPlantId: plantId, distributionType: 'internal_issue', status: 'confirmed', isDeleted: { $ne: true },
+        })
+            .select('holderName targetLine holderType distributedAt items.materialId items.unit items.unitPrice items.vatRate items.inventoryStatus')
+            .sort({ distributedAt: -1, _id: -1 }).limit(60).lean(),
+    ]);
+    const teams = new Map<string, { holderName: string; targetLine: string }>();
+    const recent = new Map<string, { unit: string; unitPrice: number; vatRate: number; date?: Date }>();
+    for (const record of history) {
+        const { holderName, targetLine } = record;
+        if (record.holderType === 'team' && holderName && targetLine) {
+            const key = JSON.stringify([holderName, targetLine]).toLowerCase();
+            if (!teams.has(key)) teams.set(key, { holderName, targetLine });
+        }
+        for (const item of record.items) {
+            const key = String(item.materialId);
+            if (item.inventoryStatus !== 'applied' || !item.unit || recent.has(key)) continue;
+            recent.set(key, {
+                unit: item.unit, unitPrice: item.unitPrice || 0, vatRate: item.vatRate || 0, date: record.distributedAt ?? undefined,
+            });
+        }
+    }
+    const materials = stocks.flatMap((stock) => {
+        const material = stock.materialId;
+        if (!material) return [];
+        const materialId = String(material._id);
+        const previous = recent.get(materialId);
+        return [{
+            materialId, code: material.code, name: material.name, unit: material.unit,
+            currentStock: stock.currentStock, issuePolicy: issuePolicyOf(material),
+            wholeOnly: Boolean(material.purchasePack || material.reuseTrackingMode === 'serialized'),
+            lastIssuedAt: previous?.date,
+            lastPrice: previous?.unitPrice && sameUnit(previous.unit, material.unit) ? previous : undefined,
+        }];
+    });
+    return res.status(StatusCodes.OK).json({ plantId, materials, teams: [...teams.values()] });
+};
+
 export const createInternalDistributionRecord = async (req: Request, res: Response, next: NextFunction) => {
     const session = await mongoose.startSession();
     session.startTransaction();
@@ -698,6 +769,9 @@ export const createInternalDistributionRecord = async (req: Request, res: Respon
         if (!fromPlantId) throw new BadRequestError('Nguoi dung chua duoc gan co so');
 
         const isDraft = req.body.status === 'draft';
+        if (req.body.requestId && await DistributionRecord.exists({fromPlantId, requestId: req.body.requestId}).session(session)) {
+            throw new BadRequestError('Phiếu này đã được ghi nhận, vui lòng tải lại');
+        }
 
         const distributionCode = await generateDocumentCode({
             model: DistributionRecord,
@@ -706,7 +780,12 @@ export const createInternalDistributionRecord = async (req: Request, res: Respon
             session,
         });
 
-        const builtItems = await buildDistributionRecordItems(req.body.items ?? [], session);
+        const builtItems = await buildDistributionRecordItems(req.body.items ?? [], session, req.body.quickIssue);
+        if (req.body.quickIssue) {
+            const needsCampaign = builtItems.some((item) => item.issuePolicy === 'recoverable');
+            if (needsCampaign && !req.body.usageCampaignId) throw new BadRequestError('Chọn đợt mã hàng để theo dõi thu hồi');
+            if (!needsCampaign && req.body.usageCampaignId) throw new BadRequestError('Phiếu không có vật tư thu hồi');
+        }
 
         const distributedAt = req.body.distributedAt ? new Date(req.body.distributedAt) : new Date();
         const expectedReturnAt = req.body.expectedReturnAt ? new Date(req.body.expectedReturnAt) : undefined;
@@ -716,6 +795,7 @@ export const createInternalDistributionRecord = async (req: Request, res: Respon
         const totals = summarizeDistributionItems(builtItems);
 
         const recordData: any = {
+            requestId: req.body.requestId,
             distributionCode,
             distributionType: 'internal_issue',
             fromPlantId,
@@ -1140,7 +1220,7 @@ export const confirmDistributionRecord = async (req: Request, res: Response, nex
 };
 
 export const updateDistributionRecord = async (req: Request, res: Response, next: NextFunction) => {
-    const record = await distributionRepository.findById(String(req.params.id));
+    const record = await DistributionRecord.findOne({ _id: req.params.id, isDeleted: { $ne: true } });
     if (!record) throw new NotFoundError('Khong tim thay phieu cap phat');
 
     ensureDistributionAccess(req, record);
@@ -1148,6 +1228,7 @@ export const updateDistributionRecord = async (req: Request, res: Response, next
     const { items, note } = req.body;
 
     const updateData: Record<string, any> = {};
+    const custodyPrices: { index: number; unitPrice: number }[] = [];
 
     if (note !== undefined) {
         updateData.note = note?.trim() || undefined;
@@ -1155,14 +1236,33 @@ export const updateDistributionRecord = async (req: Request, res: Response, next
 
     if (Array.isArray(items) && items.length > 0) {
         const currentItems: any[] = (record as any).items ?? [];
-
+        const locked = ['distributed', 'confirmed'].includes(record.status);
+        const indexes = new Set<number>();
+        for (const patch of items) {
+            if (!Number.isInteger(patch.index) || !currentItems[patch.index] || indexes.has(patch.index)) {
+                throw new BadRequestError('Dòng cập nhật không hợp lệ hoặc bị lặp');
+            }
+            indexes.add(patch.index);
+        }
         const updatedItems = currentItems.map((item: any, idx: number) => {
-            const patch = items.find((i: any) => i.index === idx) ?? items[idx];
+            const patch = items.find((i: any) => i.index === idx);
             if (!patch) return item;
 
             const qty = Number(item.quantity ?? 0);
             const unitPrice = patch.unitPrice !== undefined ? Number(patch.unitPrice) : Number(item.unitPrice ?? 0);
             const vatRate = patch.vatRate !== undefined ? Number(patch.vatRate) : Number(item.vatRate ?? 0);
+            if (!Number.isFinite(unitPrice) || unitPrice < 0 || !Number.isFinite(vatRate) || vatRate < 0 || vatRate > 100) {
+                throw new BadRequestError('Đơn giá hoặc VAT không hợp lệ');
+            }
+            if (locked) {
+                if (unitPrice === Number(item.unitPrice || 0) && vatRate === Number(item.vatRate || 0)) return item;
+                if (item.unitPrice || item.totalWithVat || item.totalPrice || !unitPrice || !qty) {
+                    throw new BadRequestError('Không thể sửa giá đã chốt. Chỉ được bổ sung dòng thiếu giá.');
+                }
+                updateData.priceCompletedAt = new Date();
+                updateData.priceCompletedBy = req.userId;
+                if (item.custodyAssignmentId) custodyPrices.push({ index: idx, unitPrice });
+            }
             const totalPrice = Number((qty * unitPrice).toFixed(2));
             const vatAmount = Number(((totalPrice * vatRate) / 100).toFixed(2));
             const totalWithVat = Number((totalPrice + vatAmount).toFixed(2));
@@ -1190,7 +1290,28 @@ export const updateDistributionRecord = async (req: Request, res: Response, next
         );
     }
 
-    await (DistributionRecord as any).updateOne({ _id: (record as any)._id }, { $set: updateData });
+    const save = async (session?: mongoose.ClientSession) => {
+        const result = await DistributionRecord.updateOne({
+            _id: record._id, status: record.status, updatedAt: record.updatedAt, isDeleted: { $ne: true },
+        }, { $set: updateData }, { runValidators: true, session });
+        if (!result.matchedCount) throw new BadRequestError('Phiếu đã thay đổi, vui lòng tải lại');
+
+        // A return or transfer has already moved reference value to a different holder or pool.
+        for (const { index, unitPrice } of custodyPrices) {
+            const updated = await MaterialCustodyAssignment.updateOne({
+                _id: record.items[index].custodyAssignmentId,
+                sourceDistributionId: record._id, sourceDistributionItemIndex: index,
+                plantId: record.fromPlantId, isDeleted: { $ne: true }, unitPrice: 0,
+                quantityReturnedUsable: 0, quantityReturnedRepair: 0, quantityReturnedDamaged: 0,
+                quantityTransferred: 0, quantityLost: 0,
+            }, { $set: { unitPrice, updatedBy: req.userId } }, { session });
+            if (!updated.matchedCount) {
+                throw new BadRequestError('Cần đối chiếu lịch sử thu hồi hoặc chuyển người giữ trước khi bổ sung giá');
+            }
+        }
+    };
+    if (custodyPrices.length) await mongoose.connection.transaction(save);
+    else await save();
 
     const updated = await distributionRepository.findById(String(req.params.id));
     return res.status(StatusCodes.OK).json(
@@ -1204,7 +1325,7 @@ export const updateDistributionRecord = async (req: Request, res: Response, next
 };
 
 export const exportRangeDistributionXlsx = async (req: Request, res: Response, next: NextFunction) => {
-    const filter = buildDistributionFilter(req.query, req);
+    const filter = await buildDistributionFilter(req.query, req);
     const records = await distributionRepository.findMany(filter, { sort: 'createdAt' });
 
     if (!records.length) {

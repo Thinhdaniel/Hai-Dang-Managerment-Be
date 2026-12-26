@@ -255,7 +255,7 @@ export const matchMaterialsForItems = async (
         isActive: { $ne: false },
         ...(needsLookupPool ? {} : { _id: { $in: explicitIds.filter((id) => mongoose.isValidObjectId(id)) } }),
     })
-        .select('_id code name unit category description trackInventory isActive')
+        .select('_id code name unit purchasePack category description trackInventory isActive')
         .lean();
 
     if (options.session) {

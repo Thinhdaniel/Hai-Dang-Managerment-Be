@@ -28,7 +28,17 @@ const POItemSchema = new mongoose.Schema(
         unit: { type: String, trim: true },
         quantityRequested: { type: Number, min: 0, default: 0 },
         quantityOrdered: { type: Number, min: 0, default: 0 },
+        stockUnit: { type: String, trim: true },
+        unitsPerPurchase: { type: Number, min: 1, validate: Number.isSafeInteger },
         quantityReceived: { type: Number, min: 0, default: 0 },
+        receipts: {
+            type: [new mongoose.Schema({
+                at: { type: Date, required: true },
+                quantity: { type: Number, required: true, min: 0 },
+                legacy: Boolean,
+            }, { _id: false })],
+            default: undefined,
+        },
         quantityMissing: { type: Number, min: 0, default: 0 },
         lineStatus: {
             type: String,
@@ -90,6 +100,8 @@ const PurchaseOrderSchema = new mongoose.Schema(
         createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
         orderedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
         orderedAt: { type: Date },
+        receiptKeys: { type: [String], default: undefined },
+        returnRevision: { type: Number, default: 0 },
         receivedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
         receivedAt: { type: Date },
         cancelledBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },

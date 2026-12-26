@@ -61,7 +61,35 @@ export const confirmDistributionSchema = z.object({
     note: zOptionalString(),
 });
 
+const quickIssueItem = z.object({
+    materialId: zObjectId('Vật tư'),
+    unit: z.string().trim().min(1),
+    issuePolicy: z.enum(['consumable', 'replacement', 'recoverable']),
+    quantity: z.number().positive().max(Number.MAX_SAFE_INTEGER),
+    unitPrice: z.number().min(0).max(Number.MAX_SAFE_INTEGER),
+    vatRate: z.number().min(0).max(100),
+    note: z.string().trim().max(500).optional(),
+});
+
+export const quickIssueSchema = z.object({
+    requestId: z.string().uuid(),
+    holderName: z.string().trim().min(1).max(100),
+    targetLine: z.string().trim().min(1).max(100),
+    usageCampaignId: zObjectId('Đợt mã hàng').optional(),
+    items: z.array(quickIssueItem).min(1).refine(
+        (items) => new Set(items.map((item) => item.materialId.toLowerCase())).size === items.length,
+        'Một vật tư chỉ được xuất hiện một lần trên phiếu cấp nhanh'
+    ),
+}).transform((body) => ({
+    ...body,
+    requesterName: body.holderName,
+    holderType: 'team' as const,
+    status: 'confirmed' as const,
+    quickIssue: true,
+}));
+
 export const createInternalDraftSchema = z.object({
+    requestId: z.string().uuid().optional(),
     targetDepartment: zOptionalString(),
     targetLine: zOptionalString(),
     requesterName: zRequiredString('Ten nguoi xin cap'),

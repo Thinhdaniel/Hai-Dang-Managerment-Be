@@ -12,6 +12,7 @@ type FindManyOptions = {
 
 const buildDistributionQuery = (filter: DistributionFilter) =>
     DistributionRecord.find(filter)
+        .populate('usageCampaignId', 'itemCode campaignCode')
         .populate('fromPlantId')
         .populate('toPlantId')
         .populate('purchaseOrderId')
@@ -35,6 +36,7 @@ export const distributionRepository = {
 
     findById(id: string, session?: ClientSession) {
         const query = DistributionRecord.findOne({ _id: id, isDeleted: { $ne: true } })
+            .populate('usageCampaignId', 'itemCode campaignCode')
             .populate('fromPlantId')
             .populate('toPlantId')
             .populate('purchaseOrderId')

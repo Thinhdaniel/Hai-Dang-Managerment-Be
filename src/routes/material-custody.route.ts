@@ -14,6 +14,7 @@ import {
     processReusableStockSchema,
     reissueReusableMaterialSchema,
     resolveMaterialCustodySchema,
+    returnUsableBatchSchema,
     transferMaterialCustodySchema,
     updateMaterialRecipientSchema,
 } from '@/validations/material-custody.validation';
@@ -80,6 +81,7 @@ router.post(
 router.post('/campaigns/:id/close', validateObjectIdParams('id'), asyncHandler(materialCustodyService.closeCampaign));
 
 router.get('/assignments', asyncHandler(materialCustodyService.listAssignments));
+router.post('/assignments/return-usable', validator(returnUsableBatchSchema), asyncHandler(materialCustodyService.returnUsableBatch));
 router.post(
     '/assignments/opening-balance',
     validator(createMaterialCustodyOpeningBalanceSchema),

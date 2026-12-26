@@ -7,9 +7,14 @@ import Material from '@/models/Material';
 import MaterialCustodyAssignment from '@/models/MaterialCustodyAssignment';
 import Plant from '@/models/Plant';
 import PurchaseOrder from '@/models/PurchaseOrder';
+import ReturnRecord from '@/models/ReturnRecord';
+import { issueDate, issuePeriodFilter, lineReceipts, lineValue, money, reportBound, reportPeriod, returnLineIndex } from './material-ledger';
 import PurchaseRequest from '@/models/PurchaseRequest';
 import ReusableMaterialStock from '@/models/ReusableMaterialStock';
 import { materialRepository } from '@/repositories/material.repository';
+import { issuePolicies, issuePolicyOf, normalizePolicy, sameUnit } from './material-policy';
+import DistributionRecordModel from '@/models/DistributionRecord';
+import StockMovement from '@/models/StockTransaction';
 import { buildPlantScopeFilter, getUserPlantId, isManagerRole, toId } from '@/services/material-workflow.helpers';
 import { buildPaginatedResponse, getPagination } from '@/utils/pagination';
 import customResponse from '@/utils/response';
@@ -75,6 +80,12 @@ const buildMaterialFilter = (query: Request['query']) => {
     if (query.category) {
         filter.category = query.category;
     }
+    if (query.issuePolicy === 'recoverable') {
+        filter.reuseTrackingMode = { $in: ['quantity', 'serialized'] };
+    } else if (query.issuePolicy === 'replacement' || query.issuePolicy === 'consumable') {
+        filter.reuseTrackingMode = { $nin: ['quantity', 'serialized'] };
+        filter.issuePolicy = query.issuePolicy === 'replacement' ? 'replacement' : { $ne: 'replacement' };
+    }
 
     if (query.isActive != null) {
         filter.isActive = String(query.isActive) === 'true';
@@ -139,26 +150,6 @@ const getLowStockMaterialsData = async (req: Request, category?: string) => {
         .filter((material) => material.lowStock);
 };
 
-const orderMatchesPlant = (order: any, plantId?: string) => {
-    if (!plantId) return true;
-
-    if (toId(order?.plantId) === plantId) return true;
-    if ((order?.items ?? []).some((item: any) => toId(item?.plantId) === plantId)) return true;
-
-    return (order?.purchaseRequestIds ?? []).some((request: any) => toId(request?.plantId) === plantId);
-};
-
-const getPurchaseOrdersByPlant = async (plantId?: string) => {
-    const orders = await PurchaseOrder.find({ isDeleted: { $ne: true } }).populate('purchaseRequestIds');
-
-    if (!plantId) {
-        return orders;
-    }
-
-    return orders.filter((order: any) => orderMatchesPlant(order, plantId));
-};
-
-const getOrderEffectiveDate = (order: any) => new Date(order.receivedAt || order.orderedAt || order.createdAt);
 
 type ReportGroupBy = 'day' | 'week' | 'month' | 'quarter';
 
@@ -173,21 +164,6 @@ type MaterialReportFilters = {
     groupBy: ReportGroupBy;
 };
 
-const parseDateStart = (value: unknown) => {
-    if (!value) return undefined;
-    const date = new Date(String(value));
-    if (Number.isNaN(date.getTime())) return undefined;
-    date.setHours(0, 0, 0, 0);
-    return date;
-};
-
-const parseDateEnd = (value: unknown) => {
-    if (!value) return undefined;
-    const date = new Date(String(value));
-    if (Number.isNaN(date.getTime())) return undefined;
-    date.setHours(23, 59, 59, 999);
-    return date;
-};
 
 const buildReportFilters = (query: Request['query']): MaterialReportFilters => {
     const groupBy = ['day', 'week', 'month', 'quarter'].includes(String(query.groupBy))
@@ -196,8 +172,8 @@ const buildReportFilters = (query: Request['query']): MaterialReportFilters => {
 
     return {
         plantId: query.plantId ? String(query.plantId) : undefined,
-        startDate: parseDateStart(query.startDate),
-        endDate: parseDateEnd(query.endDate),
+        startDate: reportBound(query.startDate),
+        endDate: reportBound(query.endDate, true),
         materialId: query.materialId ? String(query.materialId) : undefined,
         category: query.category ? String(query.category) : undefined,
         supplierId: query.supplierId ? String(query.supplierId) : undefined,
@@ -234,21 +210,6 @@ const isDateInRange = (date: Date, filters: MaterialReportFilters) => {
     return true;
 };
 
-const getPeriodLabel = (date: Date, groupBy: ReportGroupBy) => {
-    const year = date.getFullYear();
-    const month = String(date.getMonth() + 1).padStart(2, '0');
-    const day = String(date.getDate()).padStart(2, '0');
-
-    if (groupBy === 'day') return `${year}-${month}-${day}`;
-    if (groupBy === 'week') {
-        const firstDay = new Date(year, 0, 1);
-        const pastDays = Math.floor((date.getTime() - firstDay.getTime()) / 86400000);
-        const week = String(Math.ceil((pastDays + firstDay.getDay() + 1) / 7)).padStart(2, '0');
-        return `${year}-W${week}`;
-    }
-    if (groupBy === 'quarter') return `${year}-Q${Math.floor(date.getMonth() / 3) + 1}`;
-    return `${year}-${month}`;
-};
 
 const getSourcePurchaseRequest = (order: any, item: any) => {
     const requestId = toId(item.purchaseRequestId);
@@ -267,13 +228,17 @@ const getSourcePurchaseRequestItem = (order: any, item: any) => {
 
     // Legacy PO items created before item-level plantId only keep PR id/name/material.
     // Prefer materialId, then materialName as a best-effort fallback for old data.
+    const source = item.sourceLines?.[0];
+    if (source?.requestItemIndex != null && requestItems[source.requestItemIndex]) {
+        return requestItems[source.requestItemIndex];
+    }
     return (
         requestItems.find((entry: any) => materialId && toId(entry.materialId) === materialId) ??
         requestItems.find((entry: any) => entry.materialName && entry.materialName === item.materialName)
     );
 };
 
-const getReportOrderItemPlantId = (order: any, item: any) => {
+export const getReportOrderItemPlantId = (order: any, item: any) => {
     const itemPlantId = toId(item.plantId);
     if (itemPlantId) return itemPlantId;
 
@@ -283,7 +248,7 @@ const getReportOrderItemPlantId = (order: any, item: any) => {
 
     // Fallback for legacy data before item-level plantId existed.
     const sourceRequest = getSourcePurchaseRequest(order, item);
-    return toId(sourceRequest?.plantId) || toId(order?.plantId);
+    return toId(sourceRequest?.plantId) || toId(order?.plantId) || process.env.MAIN_PLANT_ID;
 };
 
 const itemMatchesReportFilters = (
@@ -355,139 +320,75 @@ const getOrderSupplierInfo = (order: any, items: any[] = order.items ?? []) => {
     };
 };
 
-const buildReturnReportMatch = (filters: MaterialReportFilters, purchaseOrderIds?: any[]) => {
-    const match: Record<string, any> = { isDeleted: { $ne: true } };
-
-    if (purchaseOrderIds) {
-        match.purchaseOrderId = { $in: purchaseOrderIds };
+// Project receipts and supplier credits by their own dates, never by order creation.
+export const getPurchaseOrdersForReport = async (filters: MaterialReportFilters, materialIds?: Set<string>) => {
+    const bounds = {
+        ...(filters.startDate ? { $gte: filters.startDate } : {}),
+        ...(filters.endDate ? { $lte: filters.endDate } : {}),
+    };
+    const hasBounds = Boolean(filters.startDate || filters.endDate);
+    const returns = await ReturnRecord.find({
+        isDeleted: { $ne: true }, ...(hasBounds ? { returnedAt: bounds } : {}),
+    }).lean();
+    const credits = new Map<string, typeof returns>();
+    for (const row of returns) {
+        const id = String(row.purchaseOrderId);
+        if (!credits.has(id)) credits.set(id, []);
+        credits.get(id)!.push(row);
     }
-
-    if (filters.startDate || filters.endDate) {
-        match.returnedAt = {};
-        if (filters.startDate) match.returnedAt.$gte = filters.startDate;
-        if (filters.endDate) match.returnedAt.$lte = filters.endDate;
-    }
-
-    if (filters.supplierId) {
-        match.$or = [
-            { supplierId: new mongoose.Types.ObjectId(filters.supplierId) },
-            { 'items.supplierId': new mongoose.Types.ObjectId(filters.supplierId) },
-        ];
-    }
-
-    return match;
-};
-
-const returnItemMatchesPurchaseItem = (returnItem: any, purchaseItem: any) => {
-    const returnMaterialId = toId(returnItem.materialId);
-    const purchaseMaterialId = toId(purchaseItem.materialId);
-    if (returnMaterialId && purchaseMaterialId) return returnMaterialId === purchaseMaterialId;
-    return Boolean(
-        returnItem.materialName && purchaseItem.materialName && returnItem.materialName === purchaseItem.materialName
-    );
-};
-
-const returnItemMatchesReportScope = (
-    returnItem: any,
-    filters: MaterialReportFilters,
-    materialIds: Set<string> | undefined,
-    reportItems: any[],
-    fallbackSupplierId?: string
-) => {
-    const itemMaterialId = toId(returnItem.materialId);
-    if (materialIds && (!itemMaterialId || !materialIds.has(itemMaterialId))) return false;
-
-    if (filters.supplierId) {
-        const supplierId = toId(returnItem.supplierId) || fallbackSupplierId;
-        if (supplierId !== filters.supplierId) return false;
-    }
-
-    return reportItems.some((purchaseItem) => returnItemMatchesPurchaseItem(returnItem, purchaseItem));
-};
-
-const getRefundByPurchaseOrder = async (
-    ReturnRecord: any,
-    filters: MaterialReportFilters,
-    purchaseOrders: any[],
-    materialIds?: Set<string>
-): Promise<Map<string, number>> => {
-    const purchaseOrderIds = purchaseOrders.map((order: any) => order._id);
-    if (!purchaseOrderIds.length) return new Map<string, number>();
-
-    const reportItemsByOrder = new Map(
-        purchaseOrders.map((order: any) => [String(order._id), getReportOrderItems(order, filters, materialIds)])
-    );
-    const rows = await ReturnRecord.find(buildReturnReportMatch(filters, purchaseOrderIds)).lean();
-    const refundByOrder = new Map<string, number>();
-
-    rows.forEach((record: any) => {
-        const orderId = String(record.purchaseOrderId);
-        const reportItems = reportItemsByOrder.get(orderId) ?? [];
-        const total = (record.items ?? []).reduce((sum: number, item: any) => {
-            if (!returnItemMatchesReportScope(item, filters, materialIds, reportItems, toId(record.supplierId)))
-                return sum;
-            return sum + Number(item.refundWithVat ?? 0);
-        }, 0);
-        if (total > 0) refundByOrder.set(orderId, Number(((refundByOrder.get(orderId) ?? 0) + total).toFixed(2)));
-    });
-
-    return refundByOrder;
-};
-
-const getRefundBySupplier = async (
-    ReturnRecord: any,
-    filters: MaterialReportFilters,
-    purchaseOrders: any[],
-    materialIds?: Set<string>
-): Promise<Map<string, number>> => {
-    const purchaseOrderIds = purchaseOrders.map((order: any) => order._id);
-    if (!purchaseOrderIds.length) return new Map<string, number>();
-
-    const reportItemsByOrder = new Map(
-        purchaseOrders.map((order: any) => [String(order._id), getReportOrderItems(order, filters, materialIds)])
-    );
-    const rows = await ReturnRecord.find(buildReturnReportMatch(filters, purchaseOrderIds)).lean();
-    const refundBySupplier = new Map<string, number>();
-
-    rows.forEach((record: any) => {
-        const reportItems = reportItemsByOrder.get(String(record.purchaseOrderId)) ?? [];
-        (record.items ?? []).forEach((item: any) => {
-            if (!returnItemMatchesReportScope(item, filters, materialIds, reportItems, toId(record.supplierId))) return;
-            const supplierId = toId(item.supplierId) || toId(record.supplierId);
-            if (!supplierId) return;
-            refundBySupplier.set(
-                supplierId,
-                Number(((refundBySupplier.get(supplierId) ?? 0) + Number(item.refundWithVat ?? 0)).toFixed(2))
-            );
-        });
-    });
-
-    return refundBySupplier;
-};
-
-const getPurchaseOrdersForReport = async (filters: MaterialReportFilters, materialIds?: Set<string>) => {
-    const orders = await PurchaseOrder.find({ isDeleted: { $ne: true } })
-        .populate('purchaseRequestIds')
-        .populate('supplierId')
-        .populate('items.supplierId', 'name');
-
-    return orders.filter((order: any) => {
-        if (filters.status && order.status !== filters.status) return false;
-
-        const effectiveDate = getOrderEffectiveDate(order);
-        if (!isDateInRange(effectiveDate, filters)) return false;
-
-        const orderSupplierId = toId(order.supplierId);
-        if (filters.supplierId && orderSupplierId !== filters.supplierId) {
-            const hasItemSupplier = (order.items ?? []).some(
-                (item: any) => toId(item.supplierId) === filters.supplierId
-            );
-            if (!hasItemSupplier) return false;
+    const orders = await PurchaseOrder.find({
+        isDeleted: { $ne: true }, status: { $in: ['received', 'partially_received'] },
+        ...(hasBounds ? { $or: [
+            { 'items.receipts.at': bounds }, { receivedAt: bounds },
+            { receivedAt: null }, { _id: { $in: [...credits.keys()] } },
+        ] } : {}),
+    }).populate('purchaseRequestIds', 'items plantId requestCode').populate('supplierId', 'name')
+        .populate('items.supplierId', 'name').lean();
+    const data: any[] = [];
+    for (const order of orders) {
+        if (filters.status && order.status !== filters.status) continue;
+        const items: any[] = [];
+        const push = (source: any, quantity: number, at: Date, refund?: number, legacy = false, reference?: string) => {
+            if (!itemMatchesReportFilters(source, filters, materialIds, toId(order.supplierId), order)) return;
+            const sourcePrice = getSourcePurchaseRequestItem(order, source);
+            const referencePrice = sourcePrice?.estimatedPrice || sourcePrice?.unitPrice || source.unitPrice;
+            const gross = refund == null ? lineValue(source, quantity) : 0;
+            const estimate = refund == null ? lineValue({ ...source, unitPrice: referencePrice }, quantity) : 0;
+            items.push({
+                ...source, quantityReceived: quantity, quantityRequested: quantity, totalWithVat: gross,
+                effectiveDate: at, legacy, reference, refund: refund ?? 0, isReturn: refund != null,
+                net: money(gross - (refund ?? 0)), estimate,
+            });
+        };
+        for (const item of order.items) {
+            for (const row of lineReceipts(order, item)) {
+                const at = new Date(row.at);
+                if (isDateInRange(at, filters)) push(item, row.quantity, at, undefined, row.legacy);
+            }
         }
-
-        return getReportOrderItems(order, filters, materialIds).length > 0;
-    });
+        for (const record of credits.get(String(order._id)) || []) {
+            for (const row of record.items) {
+                const index = returnLineIndex(order.items, row);
+                const source = order.items[index];
+                // Legacy returns with an ambiguous source stay visible; don't assign them to a guessed line.
+                push(source || { ...row, plantId: order.plantId }, row.quantityReturned, record.returnedAt,
+                    row.refundWithVat ?? lineValue(row, row.quantityReturned), !source, record.returnCode || undefined);
+            }
+        }
+        if (items.length) data.push({ ...order, items });
+    }
+    return data;
 };
+
+const refunded = (items: any[]) => money(items.reduce((sum, item) => sum + item.refund, 0));
+const lastReceiptInPeriod = (items: any[]) => items.reduce<Date | undefined>((date, item) =>
+    !item.isReturn && (!date || date < item.effectiveDate) ? item.effectiveDate : date, undefined);
+const estimated = (items: any[]) => money(items.reduce((sum, item) => sum + item.estimate, 0));
+const outboundStock = {
+    isDeleted: { $ne: true }, type: 'export',
+    relatedType: { $ne: 'supplier_return' }, note: { $not: /^Trả hàng NCC - / },
+};
+const issueValue = { $ifNull: ['$items.totalWithVat', '$items.totalPrice', 0] };
 
 export const getAllMaterials = async (req: Request, res: Response, next: NextFunction) => {
     const filter = buildMaterialFilter(req.query);
@@ -588,6 +489,7 @@ export const createMaterial = async (req: Request, res: Response, next: NextFunc
 
     const material = await materialRepository.create({
         ...req.body,
+        ...normalizePolicy(req.body),
         code: req.body.code?.trim() || undefined,
         createdBy: req.userId,
         updatedBy: req.userId,
@@ -608,12 +510,27 @@ export const createMaterial = async (req: Request, res: Response, next: NextFunc
 export const updateMaterial = async (req: Request, res: Response, next: NextFunction) => {
     await ensureMaterialCodeAvailable(req.body.code, String(req.params.id));
 
-    if (req.body.reuseTrackingMode === 'none' || req.body.isActive === false) {
+    const current = await Material.findOne({ _id: req.params.id, isDeleted: { $ne: true } }).lean();
+    if (!current) throw new NotFoundError('Không tìm thấy vật tư');
+    const policy = normalizePolicy(req.body, current);
+    const changeUnit = req.body.unit != null && !sameUnit(req.body.unit, current.unit);
+    const changeMode = policy.reuseTrackingMode !== (current.reuseTrackingMode ?? 'none');
+    if (changeUnit && (await InventoryStock.collection.findOne({ materialId: current._id, currentStock: { $ne: 0 } }) ||
+        await StockMovement.exists({ materialId: current._id }) ||
+        await PurchaseOrder.exists({ 'items.materialId': current._id, isDeleted: { $ne: true } }))) {
+        throw new BadRequestError('Mã đã có tồn hoặc giao dịch. Không đổi đơn vị tồn khi chưa đối chiếu chuyển đổi.');
+    }
+    if ((changeUnit || changeMode || policy.issuePolicy !== issuePolicyOf(current)) &&
+        await DistributionRecordModel.exists({
+            'items.materialId': current._id, status: { $in: ['draft', 'pending'] }, isDeleted: { $ne: true },
+        })) throw new BadRequestError('Có phiếu cấp chưa chốt. Hãy xử lý phiếu trước khi thay đổi chính sách.');
+    if (changeUnit || changeMode || req.body.isActive === false) {
         await ensureMaterialCustodyCanBeDisabled(String(req.params.id));
     }
 
     const material = await materialRepository.updateById(String(req.params.id), {
         ...req.body,
+        ...policy,
         code: req.body.code?.trim() || undefined,
         updatedBy: req.userId,
     });
@@ -710,28 +627,24 @@ export const getMaterialReportsSummary = async (req: Request, res: Response, nex
         pendingRequestFilter['items.materialId'] = { $in: materialObjectIds };
     }
 
-    const [totalMaterials, pendingRequestCount, lowStockMaterials, purchaseOrders, ReturnRecord, DistributionRecord] =
+    const [totalMaterials, pendingRequestCount, lowStockMaterials, purchaseOrders, DistributionRecord] =
         await Promise.all([
             Material.countDocuments(materialCountFilter),
             PurchaseRequest.countDocuments(pendingRequestFilter),
             getLowStockMaterialsData(req),
             getPurchaseOrdersForReport(filters, materialIds),
-            import('@/models/ReturnRecord').then((m) => m.default),
+
             import('@/models/DistributionRecord').then((m) => m.default),
         ]);
 
-    const refundMap = await getRefundByPurchaseOrder(ReturnRecord, filters, purchaseOrders, materialIds);
+
 
     const distributionMatch: Record<string, any> = {
         isDeleted: { $ne: true },
         status: { $in: ['distributed', 'confirmed'] },
         ...(filters.plantId ? { toPlantId: new mongoose.Types.ObjectId(filters.plantId) } : {}),
     };
-    if (filters.startDate || filters.endDate) {
-        distributionMatch.createdAt = {};
-        if (filters.startDate) distributionMatch.createdAt.$gte = filters.startDate;
-        if (filters.endDate) distributionMatch.createdAt.$lte = filters.endDate;
-    }
+    Object.assign(distributionMatch, issuePeriodFilter(filters));
     if (materialIds) {
         distributionMatch['items.materialId'] = {
             $in: Array.from(materialIds).map((id) => new mongoose.Types.ObjectId(id)),
@@ -755,7 +668,10 @@ export const getMaterialReportsSummary = async (req: Request, res: Response, nex
         {
             $group: {
                 _id: null,
-                totalWithVat: { $sum: { $ifNull: ['$items.totalWithVat', 0] } },
+                totalWithVat: { $sum: issueValue },
+                missingPrices: { $sum: { $cond: [{ $and: [
+                    { $gt: ['$items.quantity', 0] }, { $lte: [issueValue, 0] },
+                ] }, 1, 0] } },
                 count: { $addToSet: '$_id' },
             },
         },
@@ -765,21 +681,11 @@ export const getMaterialReportsSummary = async (req: Request, res: Response, nex
         const items = getReportOrderItems(order, filters, materialIds);
         return sum + sumItemsAmount(items, 'totalWithVat');
     }, 0);
-    const totalRefund = Array.from(refundMap.values()).reduce((sum, value) => sum + value, 0);
+    const lines = purchaseOrders.flatMap((order) => order.items);
+    const totalRefund = refunded(lines);
     const totalDistributionCost = Number(distributionAgg[0]?.totalWithVat ?? 0);
     const distributionRecordCount = Number(distributionAgg[0]?.count?.length ?? 0);
-    const totalEstimated = purchaseOrders.reduce((sum, order: any) => {
-        const items = getReportOrderItems(order, filters, materialIds);
-        return (
-            sum +
-            items.reduce((itemSum, item) => {
-                const qty = Number(item.quantityRequested ?? item.quantityOrdered ?? 0);
-                const price = Number(item.unitPrice ?? 0);
-                const vatRate = Number(item.vatRate ?? 0);
-                return itemSum + Number((qty * price * (1 + vatRate / 100)).toFixed(2));
-            }, 0)
-        );
-    }, 0);
+    const totalEstimated = estimated(lines);
 
     return res.status(StatusCodes.OK).json(
         customResponse({
@@ -789,8 +695,11 @@ export const getMaterialReportsSummary = async (req: Request, res: Response, nex
                 totalPurchaseCost: Number(totalPurchaseCost.toFixed(2)),
                 totalDistributionCost: Number(totalDistributionCost.toFixed(2)),
                 totalRefund: Number(totalRefund.toFixed(2)),
-                totalNetPurchaseCost: Number(Math.max(0, totalPurchaseCost - totalRefund).toFixed(2)),
-                totalPriceVariance: Number((Math.max(0, totalPurchaseCost - totalRefund) - totalEstimated).toFixed(2)),
+                totalNetPurchaseCost: money(totalPurchaseCost - totalRefund),
+                totalPriceVariance: money(totalPurchaseCost - totalEstimated),
+                legacyReceiptCount: lines.filter((line) => line.legacy).length,
+                missingPurchasePrices: lines.filter((line) => !line.isReturn && !line.totalWithVat).length,
+                missingDistributionPrices: distributionAgg[0]?.missingPrices || 0,
                 distributionRecordCount,
                 pendingRequestCount,
                 lowStockCount: lowStockMaterials.length,
@@ -809,13 +718,7 @@ export const getMaterialCostByPeriodReport = async (req: Request, res: Response,
     });
     const materialIds = await getMaterialIdsForReport(filters);
 
-    const [purchaseOrders, ReturnRecord] = await Promise.all([
-        getPurchaseOrdersForReport(filters, materialIds),
-        import('@/models/ReturnRecord').then((m) => m.default),
-    ]);
-
-    // Map poId → totalRefundWithVat
-    const refundMap = await getRefundByPurchaseOrder(ReturnRecord, filters, purchaseOrders, materialIds);
+    const purchaseOrders = await getPurchaseOrdersForReport(filters, materialIds);
 
     // Tách OPEX/CAPEX theo Material.costType để chart mua không bị "độn" tiền mua máy/CCDC.
     const capexTypeSet = new Set<string>(CAPEX_COST_TYPES);
@@ -826,40 +729,24 @@ export const getMaterialCostByPeriodReport = async (req: Request, res: Response,
         costTypeDocs.map((m: any) => [String(m._id), m.costType || undefined])
     );
 
-    const groupedData = purchaseOrders.reduce(
-        (result: Record<string, { total: number; opex: number; capex: number }>, order: any) => {
-            const orderDate = getOrderEffectiveDate(order);
-            const key = getPeriodLabel(orderDate, filters.groupBy);
-            const items = getReportOrderItems(order, filters, materialIds);
-
-            const itemsTotal = sumItemsAmount(items, 'totalWithVat');
-            const capexTotal = items.reduce((sum: number, item: any) => {
-                const ct = costTypeMap.get(toId(item.materialId) ?? '');
-                if (!ct || !capexTypeSet.has(ct)) return sum;
-                return sum + Number(item.totalWithVat ?? item.totalPrice ?? 0);
-            }, 0);
-            const refund = refundMap.get(String(order._id)) ?? 0;
-            const net = Math.max(0, itemsTotal - refund);
-            // Hoàn trả trừ theo tỷ lệ vào từng nhóm để opex + capex luôn = net.
-            const refundRatio = itemsTotal > 0 ? net / itemsTotal : 0;
-            const capexNet = capexTotal * refundRatio;
-            const opexNet = net - capexNet;
-
-            const row = result[key] ?? { total: 0, opex: 0, capex: 0 };
-            row.total = Number((row.total + net).toFixed(2));
-            row.opex = Number((row.opex + opexNet).toFixed(2));
-            row.capex = Number((row.capex + capexNet).toFixed(2));
-            result[key] = row;
-            return result;
-        },
-        {}
-    );
+    const groupedData: Record<string, { total: number; gross: number; opex: number; capex: number }> = {};
+    for (const order of purchaseOrders) {
+        for (const item of order.items) {
+            const key = reportPeriod(item.effectiveDate, filters.groupBy);
+            const row = groupedData[key] ??= { total: 0, gross: 0, opex: 0, capex: 0 };
+            row.gross = money(row.gross + item.totalWithVat);
+            const group = capexTypeSet.has(costTypeMap.get(toId(item.materialId) ?? '') || '') ? 'capex' : 'opex';
+            row[group] = money(row[group] + item.net);
+            row.total = money(row.total + item.net);
+        }
+    }
 
     const data = Object.entries(groupedData)
         .sort(([a], [b]) => a.localeCompare(b))
         .map(([label, row]) => ({
             period: label,
             totalAmount: row.total,
+            grossAmount: row.gross,
             opexAmount: row.opex,
             capexAmount: row.capex,
         }));
@@ -877,13 +764,7 @@ export const getMaterialCostByPeriodReport = async (req: Request, res: Response,
 export const getMaterialReportBySupplier = async (req: Request, res: Response, next: NextFunction) => {
     const filters = buildReportFilters(req.query);
     const materialIds = await getMaterialIdsForReport(filters);
-    const [purchaseOrders, ReturnRecord] = await Promise.all([
-        getPurchaseOrdersForReport(filters, materialIds),
-        import('@/models/ReturnRecord').then((m) => m.default),
-    ]);
-
-    // Refund theo supplierId ở item level (chính xác khi PO có nhiều NCC)
-    const refundBySupplier = await getRefundBySupplier(ReturnRecord, filters, purchaseOrders, materialIds);
+    const purchaseOrders = await getPurchaseOrdersForReport(filters, materialIds);
 
     const groupedData: Record<
         string,
@@ -899,7 +780,7 @@ export const getMaterialReportBySupplier = async (req: Request, res: Response, n
             if (!groupedData[key]) {
                 groupedData[key] = { supplierId, supplierName, totalAmount: 0, orderCount: new Set() };
             }
-            groupedData[key].totalAmount += item.totalWithVat ?? item.totalPrice ?? 0;
+            groupedData[key].totalAmount += item.net;
             groupedData[key].orderCount.add(String(order._id));
         });
     });
@@ -908,9 +789,7 @@ export const getMaterialReportBySupplier = async (req: Request, res: Response, n
         .map(({ supplierId, supplierName, totalAmount, orderCount }) => ({
             supplierId,
             supplierName,
-            totalAmount: Number(
-                Math.max(0, totalAmount - (supplierId ? (refundBySupplier.get(supplierId) ?? 0) : 0)).toFixed(2)
-            ),
+            totalAmount: money(totalAmount),
             orderCount: orderCount.size,
         }))
         .sort((a, b) => b.totalAmount - a.totalAmount);
@@ -928,26 +807,15 @@ export const getMaterialReportBySupplier = async (req: Request, res: Response, n
 export const getMaterialPriceComparisonReport = async (req: Request, res: Response, next: NextFunction) => {
     const filters = buildReportFilters(req.query);
     const materialIds = await getMaterialIdsForReport(filters);
-    const [purchaseOrders, ReturnRecord] = await Promise.all([
-        getPurchaseOrdersForReport(filters, materialIds),
-        import('@/models/ReturnRecord').then((m) => m.default),
-    ]);
-
-    const refundMap = await getRefundByPurchaseOrder(ReturnRecord, filters, purchaseOrders, materialIds);
+    const purchaseOrders = await getPurchaseOrdersForReport(filters, materialIds);
 
     const data = purchaseOrders.map((order: any) => {
         const items = getReportOrderItems(order, filters, materialIds);
         const supplierInfo = getOrderSupplierInfo(order, items);
-        const estimatedTotal = items.reduce((sum: number, item: any) => {
-            const qty = Number(item.quantityRequested ?? 0);
-            const price = Number(item.unitPrice ?? 0);
-            const vatRate = Number(item.vatRate ?? 0);
-            const base = Number((qty * price).toFixed(2));
-            return sum + Number((base * (1 + vatRate / 100)).toFixed(2));
-        }, 0);
+        const estimatedTotal = estimated(items);
         const actualTotal = Number(sumItemsAmount(items, 'totalWithVat').toFixed(2));
-        const refundTotal = refundMap.get(String(order._id)) ?? 0;
-        const netActual = Number(Math.max(0, actualTotal - refundTotal).toFixed(2));
+        const refundTotal = refunded(items);
+        const netActual = money(actualTotal - refundTotal);
 
         return {
             orderId: String(order._id),
@@ -959,9 +827,9 @@ export const getMaterialPriceComparisonReport = async (req: Request, res: Respon
             actualTotal,
             refundTotal: Number(refundTotal.toFixed(2)),
             netActual,
-            difference: Number((netActual - estimatedTotal).toFixed(2)),
+            difference: money(actualTotal - estimatedTotal),
             orderedAt: order.orderedAt ? new Date(order.orderedAt).toISOString() : undefined,
-            receivedAt: order.receivedAt ? new Date(order.receivedAt).toISOString() : undefined,
+            receivedAt: lastReceiptInPeriod(items)?.toISOString(),
             status: order.status,
         };
     });
@@ -981,7 +849,7 @@ export const getTopMaterials = async (req: Request, res: Response, next: NextFun
     const materialIds = await getMaterialIdsForReport(filters);
     const limit = Math.min(Number(req.query.limit) || 20, 100);
 
-    const txFilter: Record<string, any> = { isDeleted: { $ne: true }, type: 'export' };
+    const txFilter: Record<string, any> = { ...outboundStock };
     if (filters.plantId) txFilter.plantId = new mongoose.Types.ObjectId(filters.plantId);
     if (materialIds) {
         txFilter.materialId = { $in: Array.from(materialIds).map((id) => new mongoose.Types.ObjectId(id)) };
@@ -1066,6 +934,9 @@ export const exportMaterialCatalogExcel = async (req: Request, res: Response, ne
         { header: 'Ngưỡng tối thiểu', key: 'minStockLevel', width: 18 },
         { header: 'Mô tả', key: 'description', width: 40 },
         { header: 'Trạng thái', key: 'isActive', width: 14 },
+        { header: 'Chính sách cấp', key: 'issuePolicy', width: 26 },
+        { header: 'Đơn vị mua', key: 'purchaseUnit', width: 16 },
+        { header: 'ĐVT tồn / ĐVT mua', key: 'packSize', width: 21 },
     ];
 
     // Style header row
@@ -1076,7 +947,7 @@ export const exportMaterialCatalogExcel = async (req: Request, res: Response, ne
     });
     ws.getRow(1).height = 22;
 
-    const materials = await materialRepository.findMany({ isDeleted: { $ne: true } }, { sort: 'name', limit: 10000 });
+    const materials = await Material.find(buildMaterialFilter(req.query)).sort('name').lean();
 
     materials.forEach((m: any) => {
         ws.addRow({
@@ -1087,6 +958,9 @@ export const exportMaterialCatalogExcel = async (req: Request, res: Response, ne
             minStockLevel: m.minStockLevel ?? 0,
             description: m.description || '',
             isActive: m.isActive !== false ? 'Hoạt động' : 'Ngừng',
+            issuePolicy: issuePolicies[issuePolicyOf(m)],
+            purchaseUnit: m.purchasePack?.unit || m.unit,
+            packSize: m.purchasePack?.size || 1,
         });
     });
 
@@ -1210,15 +1084,15 @@ export const importMaterialExcel = async (req: Request, res: Response, next: Nex
         try {
             const existing = code
                 ? await Material.findOne({ code, isDeleted: { $ne: true } })
-                      .select('_id')
+                      .select('_id unit')
                       .lean()
                 : null;
 
             if (existing) {
+                if (!sameUnit(existing.unit, unit)) throw new BadRequestError('Không đổi đơn vị tồn qua Excel');
                 await materialRepository.updateById(String(existing._id), {
                     name,
                     category: category || undefined,
-                    unit,
                     minStockLevel: minStockLevel || 0,
                     description: description || undefined,
                     updatedBy: req.userId,
@@ -1352,16 +1226,25 @@ const parseMaterialImportRows = async (fileBuffer: Buffer): Promise<MaterialImpo
     // Kiểm tra mã đã tồn tại trong DB → action = update
     const codes = rows.filter((r) => r.payload?.code).map((r) => r.payload!.code);
     const existingMap = new Map<string, string>();
+    const existingUnits = new Map<string, string>();
     if (codes.length) {
         const existing = await Material.find({ code: { $in: codes }, isDeleted: { $ne: true } })
-            .select('_id code')
+            .select('_id code unit')
             .lean();
+        existing.forEach((m) => existingUnits.set(m.code!, m.unit));
         existing.forEach((m: any) => existingMap.set(m.code, String(m._id)));
     }
 
     rows.forEach((r) => {
         if (!r.payload) return;
         if (r.payload.code && existingMap.has(r.payload.code)) {
+            if (!sameUnit(existingUnits.get(r.payload.code), r.payload.unit)) {
+                r.errors.push('Không đổi đơn vị tồn qua Excel. Kiểm tra quy cách tại danh mục vật tư.');
+                r.isValid = false;
+                r.payload = undefined;
+                return;
+            }
+            delete r.payload.unit;
             r.action = 'update';
             r.payload._existingId = existingMap.get(r.payload.code);
         } else {
@@ -1481,12 +1364,7 @@ export const getDistributionCostReport = async (req: Request, res: Response, nex
         status: { $in: ['distributed', 'confirmed'] },
     };
     if (filters.plantId) matchStage.toPlantId = new mongoose.Types.ObjectId(filters.plantId);
-    if (filters.startDate || filters.endDate) {
-        // dùng createdAt vì distributedAt có thể null trên một số record cũ
-        matchStage.createdAt = {};
-        if (filters.startDate) matchStage.createdAt.$gte = filters.startDate;
-        if (filters.endDate) matchStage.createdAt.$lte = filters.endDate;
-    }
+    Object.assign(matchStage, issuePeriodFilter(filters));
     if (materialIds) {
         matchStage['items.materialId'] = { $in: Array.from(materialIds).map((id) => new mongoose.Types.ObjectId(id)) };
     }
@@ -1510,7 +1388,7 @@ export const getDistributionCostReport = async (req: Request, res: Response, nex
         {
             $group: {
                 _id: '$toPlantId',
-                totalWithVat: { $sum: { $ifNull: ['$items.totalWithVat', 0] } },
+                totalWithVat: { $sum: issueValue },
                 totalAmount: { $sum: { $ifNull: ['$items.totalPrice', 0] } },
                 count: { $addToSet: '$_id' },
             },
@@ -1543,28 +1421,19 @@ export const getDistributionCostReport = async (req: Request, res: Response, nex
             : []),
         {
             $group: {
-                _id: {
-                    year: { $year: '$createdAt' },
-                    month: { $month: '$createdAt' },
-                    docId: '$_id',
-                    ...(filters.plantId ? { plantId: '$toPlantId' } : {}),
-                },
-                totalWithVat: { $sum: { $ifNull: ['$items.totalWithVat', 0] } },
+                _id: { date: issueDate, docId: '$_id' },
+                totalWithVat: { $sum: issueValue },
             },
         },
-        {
-            $group: {
-                _id: {
-                    year: '$_id.year',
-                    month: '$_id.month',
-                    ...(filters.plantId ? { plantId: '$_id.plantId' } : {}),
-                },
-                totalWithVat: { $sum: '$totalWithVat' },
-                count: { $sum: 1 },
-            },
-        },
-        { $sort: { '_id.year': 1, '_id.month': 1 } },
     ]);
+    const periods = new Map<string, { period: string; totalWithVat: number; count: number }>();
+    for (const entry of byPeriod) {
+        const period = reportPeriod(entry._id.date, filters.groupBy);
+        const row = periods.get(period) || { period, totalWithVat: 0, count: 0 };
+        row.totalWithVat = money(row.totalWithVat + entry.totalWithVat);
+        row.count++;
+        periods.set(period, row);
+    }
 
     return res.status(StatusCodes.OK).json(
         customResponse({
@@ -1576,11 +1445,7 @@ export const getDistributionCostReport = async (req: Request, res: Response, nex
                     totalAmount: Number(r.totalAmount.toFixed(2)),
                     count: r.count.length,
                 })),
-                byPeriod: byPeriod.map((r: any) => ({
-                    period: `${r._id.year}-${String(r._id.month).padStart(2, '0')}`,
-                    totalWithVat: Number(r.totalWithVat.toFixed(2)),
-                    count: r.count,
-                })),
+                byPeriod: [...periods.values()].sort((a,b) => a.period.localeCompare(b.period)),
             },
             message: 'Lay bao cao chi phi cap phat thanh cong',
             status: StatusCodes.OK,
@@ -1657,64 +1522,28 @@ const getPurchaseItemPlantName = (order: any, item: any, plantNameById: Map<stri
     );
 };
 
-/**
- * Danh sách chi phí MUA vật tư phẳng theo từng dòng đơn hàng, gom theo cơ sở PHÁT SINH NHU CẦU
- * (giống logic chart "Tổng chi phí vật tư theo cơ sở": dùng totalWithVat + getReportOrderItemPlantId
- * + ngày hiệu lực đơn hàng). Báo cáo chi phí vận hành dùng hàm này để cộng phần "vật tư tự mua"
- * cho các cơ sở được phép tự đặt (vd Phú Sơn) — vốn không nằm trong luồng cấp phát từ CS1.
- */
-export const getPurchaseCostEntriesByPlant = async (opts: {
-    startDate?: Date;
-    endDate?: Date;
-}): Promise<
-    Array<{
-        plantId: string;
-        plantName: string;
-        cost: number;
-        effectiveDate: Date;
-        orderId: string;
-        materialId?: string;
-    }>
-> => {
-    const filters: MaterialReportFilters = {
-        startDate: opts.startDate,
-        endDate: opts.endDate,
-        groupBy: 'month',
-    };
-
+// Purchase report groups by beneficiary. Facility self-purchase must use the buying warehouse instead.
+export const getPurchaseCostEntriesByPlant = async (opts: { startDate?: Date; endDate?: Date }) => {
+    const filters: MaterialReportFilters = { ...opts, groupBy: 'month' };
     const [purchaseOrders, plants] = await Promise.all([
         getPurchaseOrdersForReport(filters),
-        Plant.find({ isDeleted: { $ne: true } })
-            .select('_id name')
-            .lean(),
+        Plant.find({ isDeleted: { $ne: true } }).select('_id name').lean(),
     ]);
-    const plantNameById = new Map(plants.map((plant: any) => [String(plant._id), plant.name || 'Chưa xác định']));
-
-    const entries: Array<{
-        plantId: string;
-        plantName: string;
-        cost: number;
-        effectiveDate: Date;
-        orderId: string;
-        materialId?: string;
-    }> = [];
-    purchaseOrders.forEach((order: any) => {
-        const orderId = String(order._id);
-        const effectiveDate = getOrderEffectiveDate(order);
-        getReportOrderItems(order, filters).forEach((item: any) => {
-            const plantId = getReportOrderItemPlantId(order, item);
-            if (!plantId) return;
-            entries.push({
-                plantId,
-                plantName: getPurchaseItemPlantName(order, item, plantNameById),
-                cost: Number(item.totalWithVat ?? item.totalPrice ?? 0),
-                effectiveDate,
-                orderId,
-                materialId: item.materialId ? String(item.materialId) : undefined,
-            });
-        });
-    });
-    return entries;
+    const names = new Map<string, string>(plants.map((p) => [String(p._id), p.name || 'Chưa xác định']));
+    return purchaseOrders.flatMap((order) => (order.items as any[]).map((item) => {
+        const plantId = getReportOrderItemPlantId(order, item);
+        const buyerId = toId(order.plantId) || process.env.MAIN_PLANT_ID;
+        return {
+            plantId, plantName: getPurchaseItemPlantName(order, item, names),
+            buyerId, buyerName: names.get(buyerId || '') || 'Chưa xác định',
+            cost: Number(item.net), gross: Number(item.totalWithVat), effectiveDate: new Date(item.effectiveDate),
+            missingPrice: !item.isReturn && !item.totalWithVat,
+            orderId: String(order._id), materialId: toId(item.materialId), materialName: item.materialName,
+            supplierName: getItemSupplierName(item) || order.supplierName || order.supplierId?.name,
+            quantity: (item.isReturn ? -1 : 1) * item.quantityReceived * (item.unitsPerPurchase ?? 1),
+            unit: item.stockUnit || item.unit,
+        };
+    }));
 };
 
 export const getMaterialCostFlowByPlantReport = async (req: Request, res: Response, next: NextFunction) => {
@@ -1743,7 +1572,7 @@ export const getMaterialCostFlowByPlantReport = async (req: Request, res: Respon
             const plantName = getPurchaseItemPlantName(order, item, plantNameById);
             const row = getCostFlowPlantRow(rows, procurementPlantIds, plantId, plantName);
             row.purchaseCost = Number(
-                (row.purchaseCost + Number(item.totalWithVat ?? item.totalPrice ?? 0)).toFixed(2)
+                (row.purchaseCost + item.net).toFixed(2)
             );
             row.purchaseItemCount += 1;
             row.purchaseOrderIdSet.add(orderId);
@@ -1755,11 +1584,7 @@ export const getMaterialCostFlowByPlantReport = async (req: Request, res: Respon
         status: { $in: ['distributed', 'confirmed'] },
     };
     if (filters.plantId) distributionMatch.toPlantId = new mongoose.Types.ObjectId(filters.plantId);
-    if (filters.startDate || filters.endDate) {
-        distributionMatch.createdAt = {};
-        if (filters.startDate) distributionMatch.createdAt.$gte = filters.startDate;
-        if (filters.endDate) distributionMatch.createdAt.$lte = filters.endDate;
-    }
+    Object.assign(distributionMatch, issuePeriodFilter(filters));
     if (materialIds) {
         distributionMatch['items.materialId'] = {
             $in: Array.from(materialIds).map((id) => new mongoose.Types.ObjectId(id)),
@@ -1792,7 +1617,7 @@ export const getMaterialCostFlowByPlantReport = async (req: Request, res: Respon
             plantName: row.plantName,
             purchaseCost: Number(row.purchaseCost.toFixed(2)),
             distributionCost: Number(row.distributionCost.toFixed(2)),
-            totalCost: Number((row.purchaseCost + row.distributionCost).toFixed(2)),
+            totalCost: money(row.purchaseCost),
             purchaseOrderCount: row.purchaseOrderIdSet.size,
             distributionCount: row.distributionIdSet.size,
             purchaseItemCount: row.purchaseItemCount,
@@ -1801,7 +1626,7 @@ export const getMaterialCostFlowByPlantReport = async (req: Request, res: Respon
             purchaseOrderIds: Array.from(row.purchaseOrderIdSet),
             distributionIds: Array.from(row.distributionIdSet),
         }))
-        .filter((row) => row.totalCost > 0)
+        .filter((row) => row.purchaseItemCount || row.distributionItemCount)
         .sort((a, b) => b.totalCost - a.totalCost);
 
     return res.status(StatusCodes.OK).json(
@@ -1814,184 +1639,13 @@ export const getMaterialCostFlowByPlantReport = async (req: Request, res: Respon
     );
 };
 
-const exportMaterialReportExcelLegacy = async (req: Request, res: Response, next: NextFunction) => {
-    const plantId = req.query.plantId ? String(req.query.plantId) : undefined;
-    const startDate = req.query.startDate ? String(req.query.startDate) : undefined;
-    const endDate = req.query.endDate ? String(req.query.endDate) : undefined;
 
-    const ExcelJS = (await import('exceljs')).default;
-    const wb = new ExcelJS.Workbook();
-    wb.creator = 'Material Report';
-
-    const dateLabel =
-        startDate && endDate
-            ? `${new Date(startDate).toLocaleDateString('vi-VN')} - ${new Date(endDate).toLocaleDateString('vi-VN')}`
-            : 'Tất cả';
-
-    // ── Sheet 1: Tổng quan ──────────────────────────────────────────────────
-    const summaryReq = { ...req, query: { ...req.query } } as Request;
-    const summaryData = await (async () => {
-        const now = new Date();
-        const monthStart = startDate ? new Date(startDate) : new Date(now.getFullYear(), now.getMonth(), 1);
-        const monthEnd = endDate
-            ? (() => {
-                  const d = new Date(endDate);
-                  d.setHours(23, 59, 59, 999);
-                  return d;
-              })()
-            : new Date(now.getFullYear(), now.getMonth() + 1, 1);
-
-        const [totalMaterials, pendingRequestCount, lowStockMaterials, purchaseOrders] = await Promise.all([
-            Material.countDocuments({ isDeleted: { $ne: true }, isActive: { $ne: false } }),
-            PurchaseRequest.countDocuments({
-                isDeleted: { $ne: true },
-                status: 'pending',
-                ...(plantId ? { plantId } : {}),
-            }),
-            getLowStockMaterialsData(summaryReq),
-            getPurchaseOrdersByPlant(plantId),
-        ]);
-
-        const totalCost = purchaseOrders
-            .filter((o) => {
-                const d = getOrderEffectiveDate(o);
-                return d >= monthStart && d <= monthEnd;
-            })
-            .reduce((s, o: any) => s + (o.totalAmount ?? 0), 0);
-
-        return { totalMaterials, pendingRequestCount, lowStockCount: lowStockMaterials.length, totalCost };
-    })();
-
-    const ws1 = wb.addWorksheet('Tổng quan');
-    ws1.columns = [{ width: 35 }, { width: 20 }];
-    ws1.addRow(['Báo cáo vật tư - Tổng quan']);
-    ws1.addRow(['Kỳ báo cáo', dateLabel]);
-    ws1.addRow([]);
-    ws1.addRow(['Chỉ tiêu', 'Giá trị']);
-    ws1.addRow(['Tổng loại vật tư', summaryData.totalMaterials]);
-    ws1.addRow(['Tổng chi phí trong kỳ (₫)', summaryData.totalCost]);
-    ws1.addRow(['Phiếu đề xuất chờ duyệt', summaryData.pendingRequestCount]);
-    ws1.addRow(['Vật tư dưới ngưỡng tối thiểu', summaryData.lowStockCount]);
-
-    // ── Sheet 2: Chi phí theo kỳ ────────────────────────────────────────────
-    const purchaseOrders = await getPurchaseOrdersByPlant(plantId);
-    const ws2 = wb.addWorksheet('Chi phí theo kỳ');
-    ws2.columns = [
-        { header: 'Kỳ', key: 'period', width: 15 },
-        { header: 'Tổng chi phí (₫)', key: 'totalAmount', width: 20 },
-    ];
-    const costMap: Record<string, number> = {};
-    purchaseOrders.forEach((o: any) => {
-        const d = getOrderEffectiveDate(o);
-        if (startDate && d < new Date(startDate)) return;
-        if (endDate && d > new Date(endDate)) return;
-        const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-        costMap[key] = Number(((costMap[key] ?? 0) + (o.totalAmount ?? 0)).toFixed(2));
-    });
-    Object.entries(costMap)
-        .sort(([a], [b]) => a.localeCompare(b))
-        .forEach(([period, totalAmount]) => {
-            ws2.addRow({ period, totalAmount });
-        });
-
-    // ── Sheet 3: Top vật tư tiêu thụ ───────────────────────────────────────
-    const StockTransaction = (await import('@/models/StockTransaction')).default;
-    const txFilter: Record<string, any> = { isDeleted: { $ne: true }, type: 'export' };
-    if (plantId) txFilter.plantId = new mongoose.Types.ObjectId(plantId);
-    if (startDate) txFilter.createdAt = { ...txFilter.createdAt, $gte: new Date(startDate) };
-    if (endDate) {
-        const e = new Date(endDate);
-        e.setHours(23, 59, 59, 999);
-        txFilter.createdAt = { ...txFilter.createdAt, $lte: e };
-    }
-
-    const topAgg = await StockTransaction.aggregate([
-        { $match: txFilter },
-        {
-            $group: {
-                _id: '$materialId',
-                totalQty: { $sum: { $abs: '$quantity' } },
-                materialName: { $first: '$materialName' },
-            },
-        },
-        { $sort: { totalQty: -1 } },
-        { $limit: 20 },
-        { $lookup: { from: 'materials', localField: '_id', foreignField: '_id', as: 'm' } },
-        { $unwind: { path: '$m', preserveNullAndEmptyArrays: false } },
-    ]);
-
-    const ws3 = wb.addWorksheet('Top vật tư tiêu thụ');
-    ws3.columns = [
-        { header: 'STT', key: 'stt', width: 6 },
-        { header: 'Mã vật tư', key: 'code', width: 15 },
-        { header: 'Tên vật tư', key: 'name', width: 30 },
-        { header: 'ĐVT', key: 'unit', width: 10 },
-        { header: 'SL xuất', key: 'qty', width: 12 },
-    ];
-    topAgg.forEach((row: any, i: number) => {
-        ws3.addRow({
-            stt: i + 1,
-            code: row.m?.code || '',
-            name: row.m?.name || row.materialName || '',
-            unit: row.m?.unit || '',
-            qty: row.totalQty,
-        });
-    });
-
-    // ── Sheet 4: Chi phí theo NCC ───────────────────────────────────────────
-    const ws4 = wb.addWorksheet('Chi phí theo NCC');
-    ws4.columns = [
-        { header: 'Nhà cung cấp', key: 'name', width: 30 },
-        { header: 'Số đơn', key: 'count', width: 10 },
-        { header: 'Tổng tiền (₫)', key: 'total', width: 20 },
-    ];
-    const supplierMap: Record<string, { name: string; count: number; total: number }> = {};
-    purchaseOrders.forEach((o: any) => {
-        const key = String(o.supplierId?._id || o.supplierId || 'unknown');
-        const name = o.supplierName || o.supplierId?.name || 'Chưa xác định';
-        if (!supplierMap[key]) supplierMap[key] = { name, count: 0, total: 0 };
-        supplierMap[key].count += 1;
-        supplierMap[key].total = Number((supplierMap[key].total + (o.totalAmount ?? 0)).toFixed(2));
-    });
-    Object.values(supplierMap)
-        .sort((a, b) => b.total - a.total)
-        .forEach((s) => {
-            ws4.addRow({ name: s.name, count: s.count, total: s.total });
-        });
-
-    // ── Sheet 5: So sánh giá ────────────────────────────────────────────────
-    const ws5 = wb.addWorksheet('So sánh giá');
-    ws5.columns = [
-        { header: 'Mã đơn hàng', key: 'code', width: 18 },
-        { header: 'Nhà cung cấp', key: 'supplier', width: 25 },
-        { header: 'Giá dự tính (₫)', key: 'estimated', width: 18 },
-        { header: 'Giá thực tế (₫)', key: 'actual', width: 18 },
-        { header: 'Chênh lệch (₫)', key: 'diff', width: 18 },
-    ];
-    purchaseOrders.forEach((o: any) => {
-        const estimated = (o.purchaseRequestIds ?? []).reduce((s: number, r: any) => s + (r.totalEstimated ?? 0), 0);
-        const actual = Number(o.totalAmount ?? 0);
-        ws5.addRow({
-            code: o.orderCode || '',
-            supplier: o.supplierName || o.supplierId?.name || 'Chưa xác định',
-            estimated: Number(estimated.toFixed(2)),
-            actual,
-            diff: Number((actual - estimated).toFixed(2)),
-        });
-    });
-
-    const buffer = await wb.xlsx.writeBuffer();
-    const filename = `BaoCaoVatTu_${(startDate || '').replace(/-/g, '')}_${(endDate || '').replace(/-/g, '')}.xlsx`;
-    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-    return res.send(Buffer.from(buffer));
-};
 
 export const exportMaterialReportExcel = async (req: Request, res: Response, next: NextFunction) => {
     const filters = buildReportFilters(req.query);
     const materialIds = await getMaterialIdsForReport(filters);
     const ExcelJS = (await import('exceljs')).default;
-    const ReturnRecord = (await import('@/models/ReturnRecord')).default;
+
     const DistributionRecord = (await import('@/models/DistributionRecord')).default;
     const StockTransaction = (await import('@/models/StockTransaction')).default;
 
@@ -2001,7 +1655,7 @@ export const exportMaterialReportExcel = async (req: Request, res: Response, nex
 
     const dateLabel =
         filters.startDate && filters.endDate
-            ? `${filters.startDate.toLocaleDateString('vi-VN')} - ${filters.endDate.toLocaleDateString('vi-VN')}`
+            ? `${filters.startDate.toLocaleDateString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' })} - ${filters.endDate.toLocaleDateString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' })}`
             : 'Tat ca';
 
     const styleWorksheet = (ws: any) => {
@@ -2028,20 +1682,15 @@ export const exportMaterialReportExcel = async (req: Request, res: Response, nex
     };
 
     const purchaseOrders = await getPurchaseOrdersForReport(filters, materialIds);
-    const refundMap = await getRefundByPurchaseOrder(ReturnRecord, filters, purchaseOrders, materialIds);
+
 
     const purchaseRows = purchaseOrders.map((order: any) => {
         const items = getReportOrderItems(order, filters, materialIds);
         const supplierInfo = getOrderSupplierInfo(order, items);
         const actualTotal = Number(sumItemsAmount(items, 'totalWithVat').toFixed(2));
-        const estimatedTotal = items.reduce((sum, item) => {
-            const qty = Number(item.quantityRequested ?? item.quantityOrdered ?? 0);
-            const price = Number(item.unitPrice ?? 0);
-            const vatRate = Number(item.vatRate ?? 0);
-            return sum + Number((qty * price * (1 + vatRate / 100)).toFixed(2));
-        }, 0);
-        const refund = refundMap.get(String(order._id)) ?? 0;
-        const netActual = Number(Math.max(0, actualTotal - refund).toFixed(2));
+        const estimatedTotal = estimated(items);
+        const refund = refunded(items);
+        const netActual = money(actualTotal - refund);
 
         return {
             code: order.orderCode || '',
@@ -2051,26 +1700,26 @@ export const exportMaterialReportExcel = async (req: Request, res: Response, nex
                 .filter(Boolean)
                 .join(', '),
             status: order.status,
-            orderedAt: order.orderedAt ? new Date(order.orderedAt).toLocaleDateString('vi-VN') : '',
-            receivedAt: order.receivedAt ? new Date(order.receivedAt).toLocaleDateString('vi-VN') : '',
+            orderedAt: order.orderedAt ? reportPeriod(new Date(order.orderedAt), 'day') : '',
+            receivedAt: lastReceiptInPeriod(items)?.toLocaleDateString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' }) || '',
             estimatedTotal: Number(estimatedTotal.toFixed(2)),
             actualTotal,
             refund,
             netActual,
-            variance: Number((netActual - estimatedTotal).toFixed(2)),
+            variance: money(actualTotal - estimatedTotal),
             itemCount: items.length,
         };
     });
 
     const costMap: Record<string, number> = {};
     purchaseOrders.forEach((order: any) => {
-        const period = getPeriodLabel(getOrderEffectiveDate(order), filters.groupBy);
-        const items = getReportOrderItems(order, filters, materialIds);
-        const net = sumItemsAmount(items, 'totalWithVat') - (refundMap.get(String(order._id)) ?? 0);
-        costMap[period] = Number(((costMap[period] ?? 0) + Math.max(0, net)).toFixed(2));
+        for (const item of order.items) {
+            const period = reportPeriod(item.effectiveDate, filters.groupBy);
+            costMap[period] = money((costMap[period] || 0) + item.net);
+        }
     });
 
-    const txFilter: Record<string, any> = { isDeleted: { $ne: true }, type: 'export' };
+    const txFilter: Record<string, any> = { ...outboundStock };
     if (filters.plantId) txFilter.plantId = new mongoose.Types.ObjectId(filters.plantId);
     if (materialIds)
         txFilter.materialId = { $in: Array.from(materialIds).map((id) => new mongoose.Types.ObjectId(id)) };
@@ -2100,11 +1749,7 @@ export const exportMaterialReportExcel = async (req: Request, res: Response, nex
         status: { $in: ['distributed', 'confirmed'] },
     };
     if (filters.plantId) distributionMatch.toPlantId = new mongoose.Types.ObjectId(filters.plantId);
-    if (filters.startDate || filters.endDate) {
-        distributionMatch.createdAt = {};
-        if (filters.startDate) distributionMatch.createdAt.$gte = filters.startDate;
-        if (filters.endDate) distributionMatch.createdAt.$lte = filters.endDate;
-    }
+    Object.assign(distributionMatch, issuePeriodFilter(filters));
     if (materialIds) {
         distributionMatch['items.materialId'] = {
             $in: Array.from(materialIds).map((id) => new mongoose.Types.ObjectId(id)),
@@ -2116,7 +1761,7 @@ export const exportMaterialReportExcel = async (req: Request, res: Response, nex
         .populate('toPlantId')
         .lean();
 
-    const distributionItemFilters = { ...filters, plantId: undefined };
+    const distributionItemFilters = { ...filters, plantId: undefined, supplierId: undefined };
     const distributionRows = distributions.flatMap((record: any) =>
         (record.items ?? [])
             .filter((item: any) => itemMatchesReportFilters(item, distributionItemFilters, materialIds))
@@ -2130,8 +1775,9 @@ export const exportMaterialReportExcel = async (req: Request, res: Response, nex
                 unit: item.unit || '',
                 quantity: Number(item.quantityDistributed ?? item.quantity ?? 0),
                 totalAmount: Number(item.totalPrice ?? 0),
-                totalWithVat: Number(item.totalWithVat ?? 0),
-                createdAt: record.createdAt ? new Date(record.createdAt).toLocaleDateString('vi-VN') : '',
+                totalWithVat: Number(item.totalWithVat ?? item.totalPrice ?? 0),
+                createdAt: new Date(record.distributedAt || record.confirmedAt || record.createdAt)
+                    .toLocaleDateString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' }),
             }))
     );
 
@@ -2154,7 +1800,7 @@ export const exportMaterialReportExcel = async (req: Request, res: Response, nex
             }
             supplierMap[supplierKey].count.add(String(order._id));
             supplierMap[supplierKey].total = Number(
-                (supplierMap[supplierKey].total + Number(item.totalWithVat ?? item.totalPrice ?? 0)).toFixed(2)
+                (supplierMap[supplierKey].total + item.net).toFixed(2)
             );
         });
     });
@@ -2168,11 +1814,14 @@ export const exportMaterialReportExcel = async (req: Request, res: Response, nex
     wsOverview.columns = [{ width: 34 }, { width: 24 }];
     wsOverview.addRow(['Chi tieu', 'Gia tri']);
     wsOverview.addRow(['Ky bao cao', dateLabel]);
-    wsOverview.addRow(['Ngay xuat', new Date().toLocaleString('vi-VN')]);
-    wsOverview.addRow(['Chi phi mua vat tu', totalPurchaseCost]);
-    wsOverview.addRow(['Tong hoan tra', totalRefund]);
-    wsOverview.addRow(['Net sau hoan tra', Math.max(0, totalPurchaseCost - totalRefund)]);
-    wsOverview.addRow(['Gia tri cap phat vat tu', totalDistributionCost]);
+    wsOverview.addRow(['Ngày xuất', new Date().toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' })]);
+    wsOverview.addRow(['Thực nhận theo đơn (có VAT)', money(totalPurchaseCost)]);
+    wsOverview.addRow(['Trả nhà cung cấp', money(totalRefund)]);
+    wsOverview.addRow(['Mua thuần', money(totalPurchaseCost - totalRefund)]);
+    wsOverview.addRow(['Giá trị cấp phát', money(totalDistributionCost)]);
+    wsOverview.addRow(['Dòng nhận chưa có giá', purchaseOrders.flatMap((o) => o.items).filter((i) => !i.isReturn && !i.totalWithVat).length]);
+    wsOverview.addRow(['Dòng cấp chưa có giá', distributionRows.filter((row: any) => row.quantity > 0 && !row.totalWithVat).length]);
+    wsOverview.addRow(['Dòng lịch sử cần đối chiếu', purchaseOrders.flatMap((o) => o.items).filter((i) => i.legacy).length]);
     wsOverview.addRow(['So don mua vat tu', purchaseRows.length]);
     wsOverview.addRow(['So dong cap phat', distributionRows.length]);
     wsOverview.addRow(['Vat tu duoi nguong', lowStockMaterials.length]);
@@ -2197,7 +1846,7 @@ export const exportMaterialReportExcel = async (req: Request, res: Response, nex
         { header: 'Phieu de xuat', key: 'requestCodes', width: 28 },
         { header: 'Trang thai', key: 'status', width: 14 },
         { header: 'Ngay dat', key: 'orderedAt', width: 14 },
-        { header: 'Ngay nhan', key: 'receivedAt', width: 14 },
+        { header: 'Nhận cuối trong kỳ', key: 'receivedAt', width: 21 },
         { header: 'Du tinh', key: 'estimatedTotal', width: 18, style: { numFmt: '#,##0' } },
         { header: 'Thuc te', key: 'actualTotal', width: 18, style: { numFmt: '#,##0' } },
         { header: 'Hoan tra', key: 'refund', width: 18, style: { numFmt: '#,##0' } },
@@ -2207,6 +1856,25 @@ export const exportMaterialReportExcel = async (req: Request, res: Response, nex
     ];
     purchaseRows.forEach((row) => wsPurchase.addRow(row));
     styleWorksheet(wsPurchase);
+
+    const details = wb.addWorksheet('Nhận và trả NCC');
+    details.addRow(['Đơn mua', 'Ngày phát sinh', 'Nghiệp vụ', 'Phiếu trả', 'Vật tư', 'ĐVT mua', 'Số lượng mua / trả',
+        'Đơn giá mua', 'VAT %', 'Giá trị có VAT', 'Nhà cung cấp', 'Cơ sở đề xuất', 'Ghi chú',
+        'ĐVT tồn', 'Hệ số', 'SL quy đổi (+/−)']);
+    for (const order of purchaseOrders) {
+        for (const item of order.items) {
+            details.addRow([order.orderCode, reportPeriod(item.effectiveDate, 'day'),
+                item.isReturn ? 'Trả NCC' : 'Thực nhận', item.reference || '', item.materialName, item.unit,
+                item.quantityReceived, item.unitPrice, item.vatRate, item.net,
+                getItemSupplierName(item) || order.supplierName || order.supplierId?.name,
+                item.plantName || getReportOrderItemPlantId(order, item),
+                [item.legacy && 'Dữ liệu cũ cần đối chiếu', !item.unitPrice && 'Thiếu giá'].filter(Boolean).join('; '),
+                item.stockUnit || '', item.unitsPerPurchase ?? '',
+                item.unitsPerPurchase ? money((item.isReturn ? -1 : 1) * item.quantityReceived * item.unitsPerPurchase) : '']);
+        }
+    }
+    details.columns.forEach((column) => { column.width = 21; });
+    styleWorksheet(details);
 
     const wsDistribution = wb.addWorksheet('Cap phat vat tu');
     wsDistribution.columns = [
@@ -2220,7 +1888,7 @@ export const exportMaterialReportExcel = async (req: Request, res: Response, nex
         { header: 'So luong', key: 'quantity', width: 12 },
         { header: 'Tien hang', key: 'totalAmount', width: 18, style: { numFmt: '#,##0' } },
         { header: 'Tong co VAT', key: 'totalWithVat', width: 18, style: { numFmt: '#,##0' } },
-        { header: 'Ngay tao', key: 'createdAt', width: 14 },
+        { header: 'Ngày xuất', key: 'createdAt', width: 14 },
     ];
     distributionRows.forEach((row) => wsDistribution.addRow(row));
     styleWorksheet(wsDistribution);
@@ -2250,7 +1918,7 @@ export const exportMaterialReportExcel = async (req: Request, res: Response, nex
     wsSupplier.columns = [
         { header: 'Nha cung cap', key: 'supplier', width: 32 },
         { header: 'So don', key: 'orderCount', width: 12 },
-        { header: 'Tong tien mua vat tu', key: 'total', width: 22, style: { numFmt: '#,##0' } },
+        { header: 'Mua thuần (có VAT)', key: 'total', width: 22, style: { numFmt: '#,##0' } },
     ];
     Object.values(supplierMap)
         .sort((a, b) => b.total - a.total)

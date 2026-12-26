@@ -20,6 +20,7 @@ import {
     getSuppliersMap,
 } from '@/services/material-domain.helpers';
 import { matchMaterialsForItems } from '@/services/material-match.helpers';
+import { purchaseUnits } from './material-policy';
 import { notifyAdmins, notifyUser, getActorName } from '@/services/notification.helper';
 import { appendWorkflowSystemMessage } from '@/services/chat.service';
 import { buildPaginatedResponse, getPagination } from '@/utils/pagination';
@@ -53,7 +54,9 @@ const buildFreeFormItems = async (rawItems: any[]) => {
         return {
             materialId: matchedMaterial?._id || item.materialId || undefined,
             materialName: matchedMaterial?.name || item.materialName?.trim() || '',
-            unit: matchedMaterial?.unit || item.unit?.trim() || '',
+            ...(matchedMaterial
+                ? purchaseUnits(matchedMaterial, { unit: item.unit?.trim() || matchedMaterial.purchasePack?.unit })
+                : { unit: item.unit?.trim() || '' }),
             proposedBy: item.proposedBy?.trim() || '',
             purpose: item.purpose?.trim() || '',
             plantId: item.plantId || undefined,
@@ -272,7 +275,7 @@ const buildApprovalItems = async (request: any, overrideItems?: any[]) => {
             ...plainItem,
             materialId: matchedMaterial?._id || plainItem.materialId,
             materialName: matchedMaterial?.name || plainItem.materialName,
-            unit: matchedMaterial?.unit || plainItem.unit,
+            ...(matchedMaterial ? purchaseUnits(matchedMaterial, plainItem) : {}),
             catalogStatus:
                 plainItem.catalogStatus === 'ignored'
                     ? 'ignored'
@@ -658,6 +661,8 @@ export const consolidatePurchaseRequests = async (req: Request, res: Response, n
                 {
                     materialId: string;
                     unit?: string;
+                stockUnit?: string;
+                unitsPerPurchase?: number;
                     quantity: number;
                     unitPrice?: number;
                     note?: string;
@@ -676,7 +681,9 @@ export const consolidatePurchaseRequests = async (req: Request, res: Response, n
                     if (!materialId) {
                         throw new BadRequestError('Phieu de xuat chua vat tu khong hop le');
                     }
-                    const currentEntry = aggregatedItemsMap.get(materialId);
+                const key = JSON.stringify([materialId, item.unit, item.stockUnit, item.unitsPerPurchase,
+                    item.plantId || (request as any).plantId, item.estimatedPrice, itemSupplierId]);
+                const currentEntry = aggregatedItemsMap.get(key);
                     const quantity = Number(item.quantityApproved ?? item.quantityRequested ?? 0);
                     const sourceLine = {
                         purchaseRequestId: (request as any)._id,
@@ -699,9 +706,11 @@ export const consolidatePurchaseRequests = async (req: Request, res: Response, n
                             currentEntry.unitPrice = Number(item.estimatedPrice);
                         }
                     } else {
-                        aggregatedItemsMap.set(materialId, {
+                    aggregatedItemsMap.set(key, {
                             materialId: String(materialId),
                             unit: item.unit,
+                        stockUnit: item.stockUnit,
+                        unitsPerPurchase: item.unitsPerPurchase,
                             quantity,
                             unitPrice: item.estimatedPrice != null ? Number(item.estimatedPrice) : undefined,
                             note: undefined,
@@ -711,7 +720,7 @@ export const consolidatePurchaseRequests = async (req: Request, res: Response, n
                 });
             });
 
-            const materialIds = Array.from(aggregatedItemsMap.keys());
+        const materialIds = Array.from(aggregatedItemsMap.values(), (row) => row.materialId);
             const materialsMap = await getMaterialsMap(materialIds, session);
             const preparedItems = buildPurchaseOrderItems({
                 items: Array.from(aggregatedItemsMap.values()),

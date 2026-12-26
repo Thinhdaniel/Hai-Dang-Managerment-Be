@@ -13,6 +13,8 @@ const upload = excelUpload;
 
 router.use(authenticate);
 
+router.get('/reports/executive', authorize(...ROLE_GROUPS.DIRECTOR_UP), materialController.getExecutiveReport);
+
 router.get('/reports/summary', authorize(...ROLE_GROUPS.MANAGEMENT), materialController.getMaterialReportsSummary);
 router.get(
     '/reports/cost-by-period',

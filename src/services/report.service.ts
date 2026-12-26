@@ -7,6 +7,7 @@ import { Request, Response } from 'express';
 import { StatusCodes } from 'http-status-codes';
 import mongoose from 'mongoose';
 import { getPurchaseCostEntriesByPlant } from '@/services/material.service';
+import { issuePeriodFilter, reportBound, reportPeriod as getPeriodLabel } from './material-ledger';
 import { CAPEX_COST_TYPES } from '@/constant/materialCostType';
 
 type ReportGroupBy = 'day' | 'month' | 'quarter';
@@ -53,40 +54,17 @@ const getSelfPurchasePlantIds = () => {
     return new Set(splitEnvIds(process.env.PROCUREMENT_PLANT_IDS).filter((id) => !mainPlantIds.has(id)));
 };
 
-const parseDateStart = (value: unknown) => {
-    if (!value) return undefined;
-    const date = new Date(String(value));
-    if (Number.isNaN(date.getTime())) return undefined;
-    date.setHours(0, 0, 0, 0);
-    return date;
-};
-
-const parseDateEnd = (value: unknown) => {
-    if (!value) return undefined;
-    const date = new Date(String(value));
-    if (Number.isNaN(date.getTime())) return undefined;
-    date.setHours(23, 59, 59, 999);
-    return date;
-};
 
 const parseFacilityCostFilters = (query: Request['query']): FacilityCostFilters => ({
     plantId: query.plantId ? String(query.plantId) : undefined,
-    startDate: parseDateStart(query.startDate),
-    endDate: parseDateEnd(query.endDate),
+    startDate: reportBound(query.startDate),
+    endDate: reportBound(query.endDate, true),
     groupBy: ['day', 'month', 'quarter'].includes(String(query.groupBy))
         ? (String(query.groupBy) as ReportGroupBy)
         : 'month',
 });
 
-const getPeriodLabel = (date: Date, groupBy: ReportGroupBy) => {
-    const year = date.getFullYear();
-    const month = String(date.getMonth() + 1).padStart(2, '0');
-    const day = String(date.getDate()).padStart(2, '0');
 
-    if (groupBy === 'day') return `${year}-${month}-${day}`;
-    if (groupBy === 'quarter') return `${year}-Q${Math.floor(date.getMonth() / 3) + 1}`;
-    return `${year}-${month}`;
-};
 
 const isDateInRange = (date: Date, filters: FacilityCostFilters) => {
     if (filters.startDate && date < filters.startDate) return false;
@@ -199,6 +177,9 @@ export const buildFacilityCostReport = async (filters: FacilityCostFilters) => {
     const distributionMatch: Record<string, any> = {
         isDeleted: { $ne: true },
         status: { $in: DISTRIBUTION_STATUSES },
+        ...issuePeriodFilter(filters),
+        // Self-purchasing plants already include their own net receipts, not a second internal issue.
+        $nor: [{ distributionType: 'internal_issue', toPlantId: { $in: [...getSelfPurchasePlantIds()] } }],
     };
 
     if (filters.plantId) {
@@ -334,19 +315,21 @@ export const buildFacilityCostReport = async (filters: FacilityCostFilters) => {
     // từ CS1 nên trước đây bị thiếu khỏi chi phí vận hành. Chỉ cộng cho nhóm self-purchase và
     // (nếu lọc theo 1 cơ sở) đúng cơ sở đó.
     const selfPurchasePlantIds = getSelfPurchasePlantIds();
+    let missingSelfPurchasePrices = 0;
     if (selfPurchasePlantIds.size) {
         const purchaseEntries = await getPurchaseCostEntriesByPlant({
             startDate: filters.startDate,
             endDate: filters.endDate,
         });
         purchaseEntries.forEach((entry) => {
-            if (!selfPurchasePlantIds.has(entry.plantId)) return;
-            if (filters.plantId && entry.plantId !== filters.plantId) return;
+            if (!entry.buyerId || !selfPurchasePlantIds.has(entry.buyerId)) return;
+            if (filters.plantId && entry.buyerId !== filters.plantId) return;
+            if (entry.missingPrice) missingSelfPurchasePrices++;
 
             const entryCt = entry.materialId ? costTypeMap.get(entry.materialId) : undefined;
             const entryIsCapex = !!entryCt && CAPEX_COST_TYPE_SET.has(entryCt);
 
-            const plantRow = getOrCreatePlantRow(plantRows, entry.plantId, entry.plantName);
+            const plantRow = getOrCreatePlantRow(plantRows, entry.buyerId, entry.buyerName);
             if (entryIsCapex) {
                 plantRow.materialCapexCost = roundMoney(plantRow.materialCapexCost + entry.cost);
             } else {
@@ -373,11 +356,11 @@ export const buildFacilityCostReport = async (filters: FacilityCostFilters) => {
         // Đếm số đơn tự mua theo cơ sở (distinct orderId) để hiển thị ở tooltip/bảng
         const orderIdsByPlant = new Map<string, Set<string>>();
         purchaseEntries.forEach((entry) => {
-            if (!selfPurchasePlantIds.has(entry.plantId)) return;
-            if (filters.plantId && entry.plantId !== filters.plantId) return;
-            const set = orderIdsByPlant.get(entry.plantId) ?? new Set<string>();
+            if (!entry.buyerId || !selfPurchasePlantIds.has(entry.buyerId)) return;
+            if (filters.plantId && entry.buyerId !== filters.plantId) return;
+            const set = orderIdsByPlant.get(entry.buyerId) ?? new Set<string>();
             set.add(entry.orderId);
-            orderIdsByPlant.set(entry.plantId, set);
+            orderIdsByPlant.set(entry.buyerId, set);
         });
         orderIdsByPlant.forEach((orderIds, plantId) => {
             const plantRow = plantRows.get(plantId);
@@ -454,6 +437,9 @@ export const buildFacilityCostReport = async (filters: FacilityCostFilters) => {
     return {
         summary: {
             materialDistributionCost: roundMoney(materialDistributionCost),
+            missingSelfPurchasePrices,
+            missingDistributionPrices: distributions.flatMap((r) => r.items).filter((i) =>
+                Number(i.quantity) > 0 && !Number(i.totalWithVat ?? i.totalPrice)).length,
             materialSelfPurchaseCost: roundMoney(materialSelfPurchaseCost),
             materialTotalCost: roundMoney(materialDistributionCost + materialSelfPurchaseCost),
             // CAPEX (CCDC + máy móc) tách riêng — KHÔNG cộng vào chi phí vận hành.
@@ -523,6 +509,8 @@ export const exportFacilityCostSummaryExcel = async (req: Request, res: Response
     wsOverview.addRow(['So may sua ngoai', report.summary.externalRepairAssetCount]);
     wsOverview.addRow(['Phieu sua ngoai cho duyet', report.summary.pendingApprovalCount]);
     wsOverview.addRow(['Phieu sua ngoai dang xu ly', report.summary.inProgressCount]);
+    wsOverview.addRow(['Dòng cấp phát thiếu giá', report.summary.missingDistributionPrices]);
+    wsOverview.addRow(['Dòng tự mua thiếu giá', report.summary.missingSelfPurchasePrices]);
     styleWorksheet(wsOverview);
 
     const wsPlant = wb.addWorksheet('Theo co so');

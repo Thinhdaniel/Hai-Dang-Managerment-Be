@@ -12,31 +12,11 @@ import {
     getMaterialCustodyReminderDateKey,
 } from '@/services/material-custody-reminder.helpers';
 
-const EPSILON = 0.000000001;
+import { EPSILON, holderKey, outstandingExpression, upcomingLimit } from './material-custody.metrics';
+
 const TIME_ZONE = 'Asia/Ho_Chi_Minh';
-const UPCOMING_WINDOW_MS = 2 * 24 * 60 * 60 * 1000;
 let scheduleStarted = false;
 let evaluationRunning = false;
-
-const outstandingExpression = {
-    $max: [
-        0,
-        {
-            $subtract: [
-                { $ifNull: ['$quantityIssued', 0] },
-                {
-                    $add: [
-                        { $ifNull: ['$quantityReturnedUsable', 0] },
-                        { $ifNull: ['$quantityReturnedRepair', 0] },
-                        { $ifNull: ['$quantityReturnedDamaged', 0] },
-                        { $ifNull: ['$quantityLost', 0] },
-                        { $ifNull: ['$quantityTransferred', 0] },
-                    ],
-                },
-            ],
-        },
-    ],
-};
 
 const getRecipients = async (plantId: mongoose.Types.ObjectId | string) => {
     const rows = await User.find({
@@ -89,22 +69,27 @@ export const evaluateMaterialCustodyReminders = async (
                 $match: {
                     campaignId: { $in: campaignIds },
                     isDeleted: { $ne: true },
-                    dueAt: { $ne: null, $lte: new Date(now.getTime() + UPCOMING_WINDOW_MS) },
+                    dueAt: { $type: 'date', $lte: upcomingLimit(now) },
                 },
             },
             { $addFields: { outstanding: outstandingExpression } },
             { $match: { outstanding: { $gt: EPSILON } } },
             {
                 $group: {
-                    _id: '$campaignId',
+                    _id: { campaign: '$campaignId', overdue: { $lt: ['$dueAt', now] } },
                     outstandingQuantity: { $sum: '$outstanding' },
                     dueAt: { $min: '$dueAt' },
-                    holders: { $addToSet: { $ifNull: ['$recipientId', '$holderName'] } },
+                    holders: { $addToSet: holderKey },
                 },
             },
             { $project: { outstandingQuantity: 1, dueAt: 1, holderCount: { $size: '$holders' } } },
         ]);
-        const statsByCampaign = new Map(stats.map((row: any) => [String(row._id), row]));
+        const statsByCampaign = new Map<string, (typeof stats)[number]>();
+        for (const row of stats) {
+            const id = String(row._id.campaign);
+            // One alert per day, prioritizing overdue lines without adding upcoming quantities.
+            if (row._id.overdue || !statsByCampaign.has(id)) statsByCampaign.set(id, row);
+        }
         const dateKey = getMaterialCustodyReminderDateKey(now);
         let notifications = 0;
         let relevantCampaigns = 0;

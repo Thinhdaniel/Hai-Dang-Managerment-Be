@@ -133,7 +133,7 @@ export const applyStockMovement = async ({
     quantity: number;
     type: 'import' | 'export' | 'adjust';
     relatedId?: string;
-    relatedType: 'purchase_order' | 'distribution' | 'manual';
+    relatedType: 'purchase_order' | 'distribution' | 'manual' | 'supplier_return';
     performedBy?: string;
     note?: string;
     session: ClientSession;
@@ -153,7 +153,7 @@ export const applyStockMovement = async ({
         });
 
     const stockBefore = Number(inventoryStock.currentStock ?? 0);
-    const stockAfter = stockBefore + quantity;
+    const stockAfter = Number((stockBefore + quantity).toFixed(6));
 
     if (stockAfter < 0) {
         throw new BadRequestError(`Ton kho vat tu "${materialName}" khong du de thuc hien giao dich`);

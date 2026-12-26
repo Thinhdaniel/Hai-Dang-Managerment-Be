@@ -1,9 +1,11 @@
 import { Request, Response } from 'express';
 import { StatusCodes } from 'http-status-codes';
-import { endOfMonth, endOfWeek, format, startOfMonth, startOfWeek, subMonths, subWeeks } from 'date-fns';
+import { periodRange } from './material-ledger';
+import { getPurchaseCostEntriesByPlant } from './material.service';
+import { buildFacilityCostReport } from './report.service';
 import Maintenance from '@/models/Maintenance';
 import DistributionRecord from '@/models/DistributionRecord';
-import PurchaseOrder from '@/models/PurchaseOrder';
+
 import Plant from '@/models/Plant';
 import customResponse from '@/utils/response';
 
@@ -13,7 +15,7 @@ type PeriodType = 'week' | 'month';
 const METRIC_LABEL: Record<Metric, string> = {
     repair_cost: 'Chi phí sửa ngoài',
     distribution_cost: 'Chi phí cấp phát vật tư',
-    purchase_cost: 'Chi phí mua vật tư',
+    purchase_cost: 'Giá trị mua thuần vật tư',
     total_cost: 'Tổng chi phí',
     maintenance_tickets: 'Số phiếu bảo trì',
 };
@@ -35,12 +37,12 @@ const METRIC_DEFINITION: Record<Metric, { definition: string; excludes: string[]
         excludes: ['Chi phí mua vật tư chưa cấp phát', 'Chi phí sửa ngoài'],
     },
     purchase_cost: {
-        definition: 'Giá trị vật tư trên đơn mua, ghi nhận theo cơ sở của từng dòng vật tư.',
+        definition: 'Thực nhận trừ trả nhà cung cấp (có VAT), theo cơ sở phát sinh nhu cầu.',
         excludes: ['Chi phí cấp phát vật tư', 'Chi phí sửa ngoài'],
     },
     total_cost: {
-        definition: 'Tổng chi phí vận hành theo cơ sở = chi phí sửa ngoài đã hoàn tất + giá trị vật tư đã cấp phát.',
-        excludes: ['Chi phí mua vật tư nhập kho'],
+        definition: 'Chi phí vận hành = sửa ngoài + vật tư vận hành CS1 cấp + tự mua thuần ở cơ sở tự mua ngoài CS1.',
+        excludes: ['Tiền mua nhập kho CS1', 'CCDC và tài sản'],
     },
     maintenance_tickets: {
         definition: 'Số phiếu bảo trì phát sinh trong kỳ, ghi nhận theo cơ sở.',
@@ -48,27 +50,7 @@ const METRIC_DEFINITION: Record<Metric, { definition: string; excludes: string[]
     },
 };
 
-const periodRange = (type: PeriodType) => {
-    const now = new Date();
-    if (type === 'week') {
-        return {
-            start: startOfWeek(now, { weekStartsOn: 1 }),
-            end: endOfWeek(now, { weekStartsOn: 1 }),
-            prevStart: startOfWeek(subWeeks(now, 1), { weekStartsOn: 1 }),
-            prevEnd: endOfWeek(subWeeks(now, 1), { weekStartsOn: 1 }),
-            label: 'tuần này',
-            prevLabel: 'tuần trước',
-        };
-    }
-    return {
-        start: startOfMonth(now),
-        end: endOfMonth(now),
-        prevStart: startOfMonth(subMonths(now, 1)),
-        prevEnd: endOfMonth(subMonths(now, 1)),
-        label: `tháng ${format(now, 'MM/yyyy')}`,
-        prevLabel: `tháng ${format(subMonths(now, 1), 'MM/yyyy')}`,
-    };
-};
+
 
 const pct = (cur: number, prev: number) => (prev > 0 ? Math.round(((cur - prev) / prev) * 100) : cur > 0 ? 100 : 0);
 const vnd = (v: number) => `${Math.round(v).toLocaleString('vi-VN')}đ`;
@@ -83,30 +65,13 @@ const groupByPlant = async (model: any, match: Record<string, any>, valueExpr: a
 
 // Chi phí MUA gom theo cơ sở ở CẤP DÒNG: mỗi dòng vật tư trong PO có cơ sở riêng (plantId cấp phiếu thường rỗng).
 const groupPurchaseByPlant = async (s: Date, e: Date) => {
-    const rows = await PurchaseOrder.aggregate([
-        {
-            $match: {
-                isDeleted: { $ne: true },
-                status: { $in: ['ordered', 'partially_received', 'received'] },
-                createdAt: { $gte: s, $lte: e },
-            },
-        },
-        { $unwind: '$items' },
-        { $match: { 'items.lineStatus': { $ne: 'cancelled' } } },
-        {
-            $group: {
-                _id: '$items.plantId',
-                v: { $sum: { $ifNull: ['$items.totalWithVat', { $ifNull: ['$items.totalPrice', 0] }] } },
-            },
-        },
-    ]);
-    return new Map<string, number>(rows.map((r: any) => [String(r._id), Number(r.v) || 0]));
-};
-
-const mergeAdd = (a: Map<string, number>, b: Map<string, number>) => {
-    const out = new Map(a);
-    for (const [k, v] of b) out.set(k, (out.get(k) ?? 0) + v);
-    return out;
+    const entries = await getPurchaseCostEntriesByPlant({ startDate: s, endDate: e });
+    const amounts = new Map<string, number>();
+    for (const entry of entries) {
+        const key = entry.plantId || 'unknown';
+        amounts.set(key, (amounts.get(key) || 0) + entry.cost);
+    }
+    return amounts;
 };
 
 // Cấp phát vật tư: KHỚP công thức báo cáo chi phí cơ sở (report.service) để AI không lệch số liệu:
@@ -188,14 +153,12 @@ const buildMaps = async (metric: Metric, r: ReturnType<typeof periodRange>) => {
             prev: await groupByPlant(Maintenance, ticketMatch(r.prevStart, r.prevEnd), COUNT_VALUE, 'plantId'),
         };
     }
-    // total_cost = sửa ngoài + cấp phát
-    const [rcCur, dcCur, rcPrev, dcPrev] = await Promise.all([
-        groupByPlant(Maintenance, repairMatch(r.start, r.end), REPAIR_VALUE, 'plantId'),
-        groupDistByPlant(r.start, r.end),
-        groupByPlant(Maintenance, repairMatch(r.prevStart, r.prevEnd), REPAIR_VALUE, 'plantId'),
-        groupDistByPlant(r.prevStart, r.prevEnd),
-    ]);
-    return { cur: mergeAdd(rcCur, dcCur), prev: mergeAdd(rcPrev, dcPrev) };
+    const operatingCost = async (startDate: Date, endDate: Date) => {
+        const report = await buildFacilityCostReport({ startDate, endDate, groupBy: 'month' });
+        return new Map(report.costByPlant.map((row) => [row.plantId || 'unknown', row.totalCost]));
+    };
+    const [cur, prev] = await Promise.all([operatingCost(r.start, r.end), operatingCost(r.prevStart, r.prevEnd)]);
+    return { cur, prev };
 };
 
 // Xếp hạng chi phí TUYỆT ĐỐI theo cơ sở trong kỳ (trả lời "cơ sở nào tốn nhất") —
@@ -214,7 +177,7 @@ export const computeCostByPlant = async (metricInput: unknown, periodInput: unkn
 
     const rows = [...cur.entries()]
         .map(([id, value]) => ({ plantName: plantName.get(id) || 'Chưa gán cơ sở', value }))
-        .filter((row) => row.value > 0)
+        .filter((row) => row.value !== 0)
         .sort((a, b) => b.value - a.value);
 
     return {

@@ -1,5 +1,8 @@
 import { Types } from 'mongoose';
-import { endOfMonth, endOfWeek, format, startOfMonth, startOfWeek, subDays, subMonths, subWeeks } from 'date-fns';
+import { subDays } from 'date-fns';
+import { periodRange } from './material-ledger';
+import { getPurchaseCostEntriesByPlant } from './material.service';
+import { buildFacilityCostReport } from './report.service';
 import DistributionRecord from '@/models/DistributionRecord';
 import PurchaseOrder from '@/models/PurchaseOrder';
 import Plant from '@/models/Plant';
@@ -20,27 +23,7 @@ export const vnd = (v: number) => `${Math.round(v || 0).toLocaleString('vi-VN')}
 
 const pct = (cur: number, prev: number) => (prev > 0 ? Math.round(((cur - prev) / prev) * 100) : cur > 0 ? 100 : 0);
 
-const periodRange = (type: PeriodType) => {
-    const now = new Date();
-    if (type === 'week') {
-        return {
-            start: startOfWeek(now, { weekStartsOn: 1 }),
-            end: endOfWeek(now, { weekStartsOn: 1 }),
-            prevStart: startOfWeek(subWeeks(now, 1), { weekStartsOn: 1 }),
-            prevEnd: endOfWeek(subWeeks(now, 1), { weekStartsOn: 1 }),
-            label: 'tuần này',
-            prevLabel: 'tuần trước',
-        };
-    }
-    return {
-        start: startOfMonth(now),
-        end: endOfMonth(now),
-        prevStart: startOfMonth(subMonths(now, 1)),
-        prevEnd: endOfMonth(subMonths(now, 1)),
-        label: `tháng ${format(now, 'MM/yyyy')}`,
-        prevLabel: `tháng ${format(subMonths(now, 1), 'MM/yyyy')}`,
-    };
-};
+
 
 // Map id->tên cơ sở, và resolve tên->id (khớp bỏ dấu, tuyệt đối hoặc chứa nhau).
 const loadPlants = async () => {
@@ -184,35 +167,19 @@ export const analyzePurchases = async (args: {
     const { nameById, resolve } = await loadPlants();
     const plantId = resolve(args.plantName);
 
-    const baseMatch = (s: Date, e: Date) => ({
-        isDeleted: { $ne: true },
-        status: { $in: ['ordered', 'partially_received', 'received'] },
-        createdAt: { $gte: s, $lte: e },
-    });
-
-    const keyField = groupBy === 'supplier' ? '$items.supplierName' : '$items.materialName';
-
-    const aggOne = async (s: Date, e: Date) => {
-        const rows = await PurchaseOrder.aggregate([
-            { $match: baseMatch(s, e) },
-            { $unwind: '$items' },
-            { $match: ACTIVE_PO_ITEM_MATCH },
-            // Lọc theo cơ sở ở CẤP DÒNG (mỗi dòng vật tư có cơ sở riêng), KHÔNG dùng plantId cấp phiếu (thường rỗng).
-            ...(plantId ? [{ $match: { 'items.plantId': new Types.ObjectId(plantId) } }] : []),
-            {
-                $group: {
-                    _id: { $ifNull: [keyField, groupBy === 'supplier' ? 'Chưa rõ NCC' : 'Chưa rõ vật tư'] },
-                    value: { $sum: PO_VALUE },
-                    qty: { $sum: { $ifNull: ['$items.quantityOrdered', 0] } },
-                    unit: { $first: '$items.unit' },
-                },
-            },
-        ]);
+    const aggOne = async (startDate: Date, endDate: Date) => {
+        const rows = await getPurchaseCostEntriesByPlant({ startDate, endDate });
         const map = new Map<string, { value: number; qty: number; unit: string }>();
         let total = 0;
         for (const row of rows) {
-            map.set(String(row._id), { value: row.value || 0, qty: row.qty || 0, unit: row.unit || '' });
-            total += row.value || 0;
+            if (plantId && row.plantId !== String(plantId)) continue;
+            const key = groupBy === 'supplier' ? row.supplierName || 'Chưa rõ NCC' : row.materialName || 'Chưa rõ vật tư';
+            const current = map.get(key) || { value: 0, qty: 0, unit: row.unit || '' };
+            current.value += row.cost;
+            current.qty += row.quantity;
+            if (current.unit !== row.unit) current.unit = '';
+            map.set(key, current);
+            total += row.cost;
         }
         return { map, total };
     };
@@ -614,21 +581,9 @@ export const purchaseSuggestion = async (args: { limit?: number }) => {
 // ============================================================
 // 8) Tổng giá trị 3 loại chi phí trong 1 kỳ (khớp công thức báo cáo)
 // ============================================================
-// Chi phí MUA: tổng item-level (totalWithVat/totalPrice) của PO đã đặt/nhận trong kỳ.
-const purchaseTotal = async (s: Date, e: Date): Promise<number> => {
-    const rows = await PurchaseOrder.aggregate([
-        {
-            $match: {
-                isDeleted: { $ne: true },
-                status: { $in: ['ordered', 'partially_received', 'received'] },
-                createdAt: { $gte: s, $lte: e },
-            },
-        },
-        { $unwind: '$items' },
-        { $match: ACTIVE_PO_ITEM_MATCH },
-        { $group: { _id: null, v: { $sum: PO_VALUE } } },
-    ]);
-    return Math.round(rows[0]?.v || 0);
+const purchaseTotal = async (startDate: Date, endDate: Date): Promise<number> => {
+    const rows = await getPurchaseCostEntriesByPlant({ startDate, endDate });
+    return Math.round(rows.reduce((sum, row) => sum + row.cost, 0));
 };
 // Chi phí CẤP PHÁT: khớp report.service (item-level + ngày hiệu lực distributedAt||confirmedAt||createdAt).
 const distributionTotal = async (s: Date, e: Date): Promise<number> => {
@@ -701,8 +656,12 @@ export const costOverview = async (args: { period?: string }) => {
         repairTotal(r.start, r.end),
         repairTotal(r.prevStart, r.prevEnd),
     ]);
-    const totalCur = pCur + dCur + rCur;
-    const totalPrev = pPrev + dPrev + rPrev;
+    const [current, previous] = await Promise.all([
+        buildFacilityCostReport({ startDate: r.start, endDate: r.end, groupBy: 'month' }),
+        buildFacilityCostReport({ startDate: r.prevStart, endDate: r.prevEnd, groupBy: 'month' }),
+    ]);
+    const totalCur = current.summary.totalFacilityCost;
+    const totalPrev = previous.summary.totalFacilityCost;
     return {
         periodLabel: r.label,
         prevLabel: r.prevLabel,
@@ -729,7 +688,7 @@ export const comparePurchaseVsIssue = async (args: { period?: string }) => {
         prevLabel: r.prevLabel,
         purchase: block(pCur, pPrev),
         distribution: block(dCur, dPrev),
-        gap, // mua - cấp phát: dương = nhập nhiều hơn xuất (tăng tồn), âm = xuất nhiều hơn nhập (giảm tồn)
+        gap,
         higher: gap > 0 ? 'purchase' : gap < 0 ? 'distribution' : 'equal',
     };
 };

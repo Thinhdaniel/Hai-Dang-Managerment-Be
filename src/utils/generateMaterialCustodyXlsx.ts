@@ -120,7 +120,10 @@ export const buildMaterialCustodyWorkbook = (input: MaterialCustodyWorkbookInput
         ['Dòng đang giữ', input.summary.openAssignments || 0, 'Các dòng cấp phát còn trách nhiệm chưa xử lý hết'],
         ['Dòng quá hạn', input.summary.overdueAssignments || 0, 'Có hạn thu hồi đã qua và vẫn còn số lượng chưa trả'],
         ['Người / tổ đang giữ', input.summary.activeHolderCount || 0, 'Đếm người nhận hoặc tổ/chuyền còn giữ vật tư'],
-        ['Giá trị chưa thu hồi', input.summary.outstandingValue || 0, 'Giá trị tham chiếu theo đơn giá lúc cấp mới'],
+        ['Giá trị ngoài kho', input.summary.outstandingValue || 0, 'Theo bộ lọc sổ, chỉ tính các dòng có đơn giá tham chiếu, chưa VAT'],
+        ['Giá trị quá hạn', input.summary.overdueValue || 0, 'Nằm trong giá trị ngoài kho, không cộng thêm vào chi phí'],
+        ['Thiếu đơn giá', input.summary.missingPriceAssignments || 0, 'Dòng còn giữ chưa có giá, không phải vật tư miễn phí'],
+        ['Đến hạn trong 48 giờ', input.summary.upcomingAssignments || 0, 'Không bao gồm dòng đã quá hạn'],
         [
             'Vật tư dùng được trong kho tái sử dụng',
             input.summary.reusableAvailableQuantity || 0,
@@ -135,6 +138,9 @@ export const buildMaterialCustodyWorkbook = (input: MaterialCustodyWorkbookInput
     styleDataTable(overview, 4);
     overview.getColumn(2).numFmt = '#,##0.##';
     overview.getRow(8).getCell(2).numFmt = '#,##0 "đ"';
+    overview.getRow(9).getCell(2).numFmt = '#,##0 "đ"';
+    overview.getCell('A3').value = 'Sổ: theo bộ lọc';
+    overview.getCell('C3').value = 'Kho tái sử dụng: toàn cơ sở. Đợt: toàn bộ từng đợt.';
     overview.pageSetup.orientation = 'portrait';
 
     const assignments = workbook.addWorksheet('Sổ đang giữ', { properties: { tabColor: { argb: 'ED7D31' } } });
@@ -156,7 +162,14 @@ export const buildMaterialCustodyWorkbook = (input: MaterialCustodyWorkbookInput
         { width: 17 },
         { width: 27 },
     ];
-    prepareSheet(assignments, 'SỔ TRÁCH NHIỆM VẬT TƯ ĐANG SỬ DỤNG', subtitle, 16);
+    assignments.getColumn(17).width = 18;
+    assignments.getColumn(18).width = 21;
+    assignments.getColumn(19).width = 17;
+    assignments.getColumn(20).width = 15;
+    assignments.getColumn(21).width = 15;
+    assignments.getColumn(22).width = 15;
+    assignments.getColumn(23).width = 15;
+    prepareSheet(assignments, 'SỔ TRÁCH NHIỆM VẬT TƯ ĐANG SỬ DỤNG', subtitle, 23);
     assignments.addRow([]);
     assignments.addRow([
         'STT',
@@ -175,6 +188,7 @@ export const buildMaterialCustodyWorkbook = (input: MaterialCustodyWorkbookInput
         'Hạn thu',
         'Trạng thái',
         'Nguồn / ghi chú',
+        'Đơn giá chưa VAT', 'Giá trị còn giữ', 'Trả dùng tốt', 'Chờ sửa', 'Hỏng', 'Mất', 'Chuyển đi',
     ]);
     input.assignments.forEach((row, index) => {
         const returned = Number(row.quantityIssued || 0) - Number(row.outstandingQuantity || 0);
@@ -195,6 +209,10 @@ export const buildMaterialCustodyWorkbook = (input: MaterialCustodyWorkbookInput
             formatDate(row.dueAt),
             assignmentStatusLabel(row.status, row.overdue),
             [sourceLabel(row.sourceType), row.note].filter(Boolean).join(' · '),
+            row.unitPrice || 'Chưa có giá',
+            row.outstandingQuantity && !row.unitPrice ? 'Thiếu giá' : row.outstandingValue || 0,
+            row.quantityReturnedUsable || 0, row.quantityReturnedRepair || 0, row.quantityReturnedDamaged || 0,
+            row.quantityLost || 0, row.quantityTransferred || 0,
         ]);
         if (row.overdue) {
             assignments.getRow(assignments.rowCount).getCell(15).fill = {
@@ -224,7 +242,8 @@ export const buildMaterialCustodyWorkbook = (input: MaterialCustodyWorkbookInput
         { width: 17 },
         { width: 30 },
     ];
-    prepareSheet(campaignSheet, 'ĐỐI SOÁT THU HỒI THEO MÃ HÀNG', subtitle, 12);
+    [13, 14, 15, 16].forEach(column => { campaignSheet.getColumn(column).width = 19; });
+    prepareSheet(campaignSheet, 'ĐỐI SOÁT THU HỒI THEO MÃ HÀNG', subtitle, 16);
     campaignSheet.addRow([]);
     campaignSheet.addRow([
         'STT',
@@ -239,6 +258,7 @@ export const buildMaterialCustodyWorkbook = (input: MaterialCustodyWorkbookInput
         'Chưa thu',
         'Hạn thu',
         'Ghi chú',
+        'Giá trị đã biết', 'Dòng quá hạn', 'Giá trị quá hạn', 'Dòng thiếu giá',
     ]);
     input.campaigns.forEach((row, index) =>
         campaignSheet.addRow([
@@ -259,9 +279,12 @@ export const buildMaterialCustodyWorkbook = (input: MaterialCustodyWorkbookInput
             ]
                 .filter(Boolean)
                 .join(' '),
+            row.outstandingValue || 0, row.overdueAssignments || 0, row.overdueValue || 0, row.missingPriceAssignments || 0,
         ])
     );
     styleDataTable(campaignSheet, 4);
+    [13, 15].forEach(column => { campaignSheet.getColumn(column).numFmt = '#,##0.## "đ"'; });
+    [17, 18].forEach(column => { assignments.getColumn(column).numFmt = '#,##0.## "đ"'; });
     [7, 8, 9, 10].forEach((column) => {
         campaignSheet.getColumn(column).numFmt = '#,##0.##';
     });

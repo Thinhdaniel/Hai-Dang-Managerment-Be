@@ -34,7 +34,7 @@ const StockTransactionSchema = new mongoose.Schema(
         },
         relatedType: {
             type: String,
-            enum: ['purchase_order', 'distribution', 'manual', 'express_dispatch'],
+            enum: ['purchase_order', 'distribution', 'manual', 'supplier_return', 'express_dispatch'],
             default: 'manual',
         },
         performedBy: {

@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import ExcelJS from 'exceljs';
+import Plant from '@/models/Plant';
+import { returnUsableBatchSchema } from '@/validations/material-custody.validation';
 import { before, after, beforeEach, test } from 'node:test';
 import mongoose from 'mongoose';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
@@ -27,6 +30,8 @@ let assignment: any;
 const call = async (handler: any, body = {}, id?: any, query = {}, ownPlant = plant) => {
     let result: any;
     const res = {
+        setHeader: () => {},
+        send: (payload: Buffer) => { result = payload; },
         status: () => res,
         json: (payload: any) => {
             result = payload;
@@ -282,6 +287,7 @@ test('concurrent append/finalize never leaves unexported items on confirmed draf
 test('active campaign individual due dates notify only scoped managers and global roles once daily', async () => {
     const now = new Date();
     await Assignment.updateOne({ _id: assignment._id }, { $set: { dueAt: new Date(now.getTime() - 60000) } });
+    await Assignment.create({ ...assignment.toObject(), _id: undefined, quantityIssued: 2, dueAt: new Date(+now + 3600000) });
     const foreignUser = new mongoose.Types.ObjectId();
     const adminUser = new mongoose.Types.ObjectId();
     await User.collection.insertMany([
@@ -313,8 +319,84 @@ test('active campaign individual due dates notify only scoped managers and globa
     await evaluateMaterialCustodyReminders('internal', now);
     const notices = await Notification.find().lean();
     assert.equal(notices.length, 2);
+    assert.ok(notices.every(n => n.message.includes('còn 10 đơn vị')));
     assert.ok(notices.every((n) => String(n.userId) !== String(foreignUser)));
     assert.ok(notices.every((n) => n.actionData?.campaignId === String(campaign._id)));
+});
+
+test('campaign, full filtered ledger and Excel distinguish overdue, unpriced, upcoming and resolved lines', async () => {
+    await Plant.collection.insertOne({ _id: plant, name: 'Test CS1' });
+    await Assignment.updateOne({ _id: assignment._id }, { dueAt: new Date(Date.now() - 60000) });
+    const another = (fields: object) => Assignment.create({ ...assignment.toObject(), _id: undefined, ...fields });
+    await another({ lineName: 'CM2', unitPrice: 0, dueAt: new Date(Date.now() + 3600000) });
+    await another({ holderName: 'Cũ', quantityLost: 10, status: 'resolved', dueAt: new Date(0) });
+    await another({ holderName: 'Khác', plantId: new mongoose.Types.ObjectId() });
+    await call(custody.resolveAssignment, { resolution: 'usable', quantity: 4 }, assignment._id);
+    const entire = await call(custody.listAssignments, {}, undefined, { limit: '1' });
+    assert.equal(entire.data.length, 1);
+    assert.equal(entire.summary.openAssignments, 2);
+    assert.equal(entire.summary.activeHolderCount, 2);
+    assert.equal(entire.summary.overdueAssignments, 1);
+    assert.equal(entire.summary.upcomingAssignments, 1);
+    assert.equal(entire.summary.overdueValue, 150000);
+    assert.equal(entire.summary.missingPriceAssignments, 1);
+    const stats = (await call(custody.listCampaigns)).data[0];
+    assert.equal(stats.holderCount, 2);
+    assert.equal(stats.outstandingValue, 150000);
+    assert.equal((await call(custody.getSummary)).overdueAssignments, 1);
+    const query = { view: 'overdue', campaignId: String(campaign._id) };
+    const late = await call(custody.listAssignments, {}, undefined, query);
+    assert.equal(late.total, 1);
+    assert.equal(late.summary.missingPriceAssignments, 0);
+    assert.equal(late.data[0].outstandingQuantity, 6);
+    const unpriced = await call(custody.listAssignments, {}, undefined, { view: 'unpriced' });
+    assert.equal(unpriced.total, 1);
+    assert.equal(unpriced.summary.outstandingValue, 0);
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.load(await call(custody.exportMaterialCustodyReport, {}, undefined, query));
+    assert.equal(workbook.worksheets[0].getCell('B5').value, 1);
+    assert.equal(workbook.worksheets[0].getCell('B8').value, 150000);
+    assert.equal(workbook.worksheets[1].rowCount, 5);
+    assert.equal(workbook.worksheets[1].getCell('R5').value, 150000);
+    assert.equal(workbook.worksheets[2].getCell('P5').value, 1);
+});
+
+test('unpriced returns do not dilute reference price; same-campaign transfers preserve the deadline', async () => {
+    await Assignment.updateOne({ _id: assignment._id }, { dueAt: new Date(Date.now() - 60000), unitPrice: 0 });
+    await call(custody.transferAssignment, {
+        quantity: 2, holderType: 'team', holderName: 'CM2', campaignId: String(campaign._id),
+    }, assignment._id);
+    assert.equal((await call(custody.getSummary)).overdueAssignments, 2);
+    await Pool.create({ plantId: plant, materialId: material._id, availableQuantity: 1, availableReferenceValue: 50000 });
+    await call(custody.resolveAssignment, { quantity: 1, resolution: 'usable' }, assignment._id);
+    const pool = await Pool.findOne();
+    assert.equal(pool?.availableQuantity, 2);
+    assert.equal(pool?.availableReferenceValue, undefined);
+    await assert.rejects(call(custody.reissueReusable, {
+        materialId: String(material._id), quantity: 1, holderType: 'team', holderName: 'CM3', campaignId: String(campaign._id),
+    }), /xac nhan don gia/);
+});
+
+test('usable batch is atomic on stale data, scoped to one campaign and cannot be replayed', async () => {
+    const second = await Assignment.create({ ...assignment.toObject(), _id: undefined, holderName: 'CM2' });
+    const items = [assignment, second].map(row => ({ id: String(row._id), quantity: 10 }));
+    const batch = { campaignId: String(campaign._id), items };
+    assert.throws(() => returnUsableBatchSchema.parse({ ...batch, items: [items[0], items[0]] }));
+    await assert.rejects(call(custody.returnUsableBatch, batch, undefined, {}, new mongoose.Types.ObjectId()));
+    await call(custody.resolveAssignment, { resolution: 'lost', quantity: 1 }, second._id);
+    await assert.rejects(call(custody.returnUsableBatch, batch), /đã thay đổi/);
+    assert.equal(await PoolMovement.countDocuments(), 0);
+    assert.equal((await Assignment.findById(assignment._id))?.quantityReturnedUsable, 0);
+    items[1].quantity = 9;
+    await Campaign.updateOne({ _id: campaign._id }, { status: 'recalling' });
+    await assert.rejects(call(custody.closeCampaign, {}, campaign._id));
+    assert.equal((await call(custody.returnUsableBatch, batch)).count, 2);
+    await assert.rejects(call(custody.returnUsableBatch, batch));
+    assert.equal((await Pool.findOne())?.availableQuantity, 19);
+    assert.equal((await Pool.findOne())?.availableReferenceValue, 475000);
+    assert.equal(await StockTransaction.countDocuments(), 0);
+    assert.equal((await call(custody.listCampaigns)).data[0].holderCount, 0);
+    await call(custody.closeCampaign, {}, campaign._id);
 });
 
 test('recipient search and capped pagination reach records beyond first 200', async () => {

@@ -528,9 +528,9 @@ const aggregatesToChart = (agg: any): AgenticChart | null => {
         const c = agg.costOverview;
         const v = (b: any) => num(b?.current ?? 0);
         return mk(
-            'pie',
-            `Cơ cấu chi phí ${c.periodLabel || ''}`.trim(),
-            ['Mua vật tư', 'Cấp phát', 'Sửa ngoài'],
+            'bar',
+            `So sánh giá trị ${c.periodLabel || ''}`.trim(),
+            ['Mua thuần', 'Cấp phát', 'Sửa ngoài'],
             'Chi phí',
             [v(c.purchase), v(c.distribution), v(c.repair)],
             'đ'

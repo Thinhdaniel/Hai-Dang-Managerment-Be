@@ -33,9 +33,13 @@ export const purchaseOrderRepository = {
         return q;
     },
 
-    updateById(id: string, update: Record<string, unknown>, session?: ClientSession) {
+    updateById(id: string, update: Record<string, unknown>, session?: ClientSession, expectedUpdatedAt?: Date) {
         const q = withPopulate(
-            PurchaseOrder.findOneAndUpdate({ _id: id, isDeleted: { $ne: true } }, update, { returnDocument: 'after', runValidators: true })
+            PurchaseOrder.findOneAndUpdate(
+                { _id: id, isDeleted: { $ne: true }, ...(expectedUpdatedAt && { updatedAt: expectedUpdatedAt }) },
+                update,
+                { returnDocument: 'after', runValidators: true }
+            )
         );
         if (session) q.session(session);
         return q;

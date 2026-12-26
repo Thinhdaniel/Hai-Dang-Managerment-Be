@@ -26,6 +26,7 @@ export const cancelPurchaseOrderItemSchema = z.object({
 });
 
 export const receivePurchaseOrderSchema = z.object({
+    requestId: z.string().uuid().optional(),
     receiptScanId: zObjectId('Lan quet phieu nhan hang').optional(),
     items: z
         .array(

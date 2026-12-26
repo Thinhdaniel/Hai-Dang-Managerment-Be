@@ -8,6 +8,7 @@ import {
     createCompensationDistributionRecordSchema,
     createDistributionRecordSchema,
     createInternalDraftSchema,
+    quickIssueSchema,
     appendInternalItemsSchema,
     finalizeInternalDraftSchema,
 } from '@/validations/distribution.validation';
@@ -19,6 +20,13 @@ router.use(authenticate);
 // Static routes first
 router.get('/', distributionController.getAllDistributionRecords);
 router.get('/export-range-xlsx', distributionController.exportRangeDistributionXlsx);
+router.get('/internal/quick-options', requireCS1Manager, distributionController.getQuickIssueOptions);
+router.post(
+    '/internal/quick',
+    requireCS1Manager,
+    validator(quickIssueSchema),
+    distributionController.createInternalDistributionRecord
+);
 router.post(
     '/',
     requireCS1Manager,

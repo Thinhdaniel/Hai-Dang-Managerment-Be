@@ -22,6 +22,14 @@ const MaterialSchema = new mongoose.Schema(
             type: String,
             enum: MATERIAL_COST_TYPE_VALUES,
         },
+        issuePolicy: { type: String, enum: ['consumable', 'replacement', 'recoverable'] },
+        purchasePack: {
+            type: new mongoose.Schema({
+                unit: { type: String, trim: true, required: true },
+                size: { type: Number, required: true, min: 1, validate: Number.isSafeInteger },
+            }, { _id: false }),
+            default: undefined,
+        },
         reuseTrackingMode: {
             type: String,
             enum: MATERIAL_REUSE_TRACKING_MODE_VALUES,

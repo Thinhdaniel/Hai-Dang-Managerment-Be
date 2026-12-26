@@ -623,7 +623,7 @@ const executeTool = async (name: ToolName, rawArgs: unknown, context: AssistantC
                         c.metric === 'repair_cost'
                             ? 'repair_cost chi tinh phieu sua NGOAI da hoan tat trong ky'
                             : c.metric === 'total_cost'
-                              ? 'total_cost khong bao gom chi phi mua vat tu nhap kho; khong duoc suy ra chi phi mua bang 0'
+                              ? 'Không cộng tiền nhập kho CS1 vào chi phí vận hành; không được suy ra chi phí mua bằng 0.'
                               : undefined,
                 },
                 render: { domain: 'cost', count: c.rows.length, items: [], aggregates: { costByPlant: c } },
@@ -768,6 +768,7 @@ const executeTool = async (name: ToolName, rawArgs: unknown, context: AssistantC
                     kyTruoc: p.prevLabel,
                     coSo: p.plantName || 'toàn hệ thống',
                     phanRaTheo: p.groupBy === 'supplier' ? 'nhà cung cấp' : 'vật tư',
+                    dinhNghia: 'Mua thuần theo cơ sở đề xuất = thực nhận có VAT trừ trả NCC trong kỳ, có thể âm.',
                     tongKyNay: p.current,
                     tongKyTruoc: p.previous,
                     deltaPct: p.deltaPct,
@@ -1101,8 +1102,8 @@ const executeTool = async (name: ToolName, rawArgs: unknown, context: AssistantC
                         deltaPct: c.distribution.deltaPct,
                     },
                     suaNgoai: { kyNay: c.repair.current, kyTruoc: c.repair.previous, deltaPct: c.repair.deltaPct },
-                    tongCong: { kyNay: c.total.current, kyTruoc: c.total.previous, deltaPct: c.total.deltaPct },
-                    ghiChu: 'Mua = nhập kho; Cấp phát = xuất dùng; Sửa ngoài = chi phí sửa chữa. 3 dòng tiền khác bản chất, không cộng gộp để so sánh hiệu quả.',
+                    tongVanHanh: { kyNay: c.total.current, kyTruoc: c.total.previous, deltaPct: c.total.deltaPct },
+                    ghiChu: 'Mua thuần = thực nhận trừ trả NCC, có VAT. Tổng vận hành theo báo cáo cơ sở, không cộng 3 chỉ số.',
                 },
                 render: { domain: 'cost', count: 0, items: [], aggregates: { costOverview: c } },
             };
@@ -1117,9 +1118,9 @@ const executeTool = async (name: ToolName, rawArgs: unknown, context: AssistantC
                     chenhLech: c.gap,
                     caoHon:
                         c.higher === 'purchase'
-                            ? 'mua nhiều hơn cấp phát (tăng tồn kho)'
+                            ? 'giá trị mua thuần cao hơn cấp phát'
                             : c.higher === 'distribution'
-                              ? 'cấp phát nhiều hơn mua (giảm tồn kho)'
+                              ? 'giá trị cấp phát cao hơn mua thuần'
                               : 'bằng nhau',
                 },
                 render: { domain: 'cost', count: 0, items: [], aggregates: { compareCost: c } },
@@ -1890,7 +1891,7 @@ const buildDeterministicAnswer = (render: ToolOutcome['render']): string | null 
     if (a.purchaseAnalysis) {
         const p = a.purchaseAnalysis;
         const at = p.plantName ? ` ở ${p.plantName}` : '';
-        const head = `Chi phí mua vật tư${at} ${p.periodLabel}: ${fmtVnd(p.current)} (${p.deltaPct >= 0 ? '+' : ''}${p.deltaPct}% so ${p.prevLabel} ${fmtVnd(p.previous)}).`;
+        const head = `Mua thuần vật tư${at} ${p.periodLabel}: ${fmtVnd(p.current)} (đã trừ trả NCC; ${p.prevLabel} ${fmtVnd(p.previous)}).`;
         const top = p.rows[0];
         if (!top) return head;
         // rows đã sắp theo |delta| -> mô tả yếu tố biến động mạnh nhất (đúng cả khi kỳ này = 0).
@@ -1956,20 +1957,20 @@ const buildDeterministicAnswer = (render: ToolOutcome['render']): string | null 
         const d = (b: any) => `${b.deltaPct >= 0 ? '+' : ''}${b.deltaPct}%`;
         return (
             `Chi phí ${c.periodLabel} tách theo 3 loại: ` +
-            `Mua vật tư ${fmtVnd(c.purchase.current)} (${d(c.purchase)}); ` +
+            `Mua thuần ${fmtVnd(c.purchase.current)} (${d(c.purchase)}); ` +
             `Cấp phát ${fmtVnd(c.distribution.current)} (${d(c.distribution)}); ` +
             `Sửa ngoài ${fmtVnd(c.repair.current)} (${d(c.repair)}). ` +
-            `Tổng cộng ${fmtVnd(c.total.current)} (${d(c.total)} so ${c.prevLabel}). ` +
-            `Lưu ý: mua = nhập kho, cấp phát = xuất dùng — 2 dòng tiền khác bản chất.`
+            `Tổng vận hành theo báo cáo cơ sở ${fmtVnd(c.total.current)} (${d(c.total)} so ${c.prevLabel}). ` +
+            `Mua thuần đã trừ trả NCC, không cộng dồn với cấp phát.`
         );
     }
     if (a.compareCost) {
         const c = a.compareCost;
         const which =
             c.higher === 'purchase'
-                ? 'MUA nhiều hơn cấp phát (đang tăng tồn kho)'
+                ? 'giá trị mua thuần cao hơn cấp phát'
                 : c.higher === 'distribution'
-                  ? 'CẤP PHÁT nhiều hơn mua (đang giảm tồn kho)'
+                  ? 'giá trị cấp phát cao hơn mua thuần'
                   : 'mua bằng cấp phát';
         return `So sánh ${c.periodLabel}: mua vật tư ${fmtVnd(c.purchase.current)} vs cấp phát ${fmtVnd(c.distribution.current)} → ${which}, chênh ${fmtVnd(Math.abs(c.gap))}.`;
     }
@@ -2194,7 +2195,7 @@ const BASE_SYSTEM_PROMPT = [
     'TOOL CHI PHI MUA & DON HANG:',
     '- cost_variance(args:{metric:repair_cost|distribution_cost|purchase_cost|total_cost|maintenance_tickets, period:week|month}): current la TONG TOAN HE THONG (TAT CA co so) + bien dong vs ky truoc, kem top co so bien dong. KHONG LOC duoc 1 co so. ⚠ TUYET DOI KHONG dung cho cau hoi ve 1 co so cu the (vd "CS2 bao nhieu") — luc do dung distribution_analysis (cap phat) / purchase_analysis (mua) voi plantName. "mua"=purchase_cost, "cap phat"=distribution_cost, "sua ngoai"=repair_cost.',
     '  ⚠ DINH NGHIA repair_cost: CHI tinh phieu sua NGOAI (thue ngoai) DA HOAN TAT trong ky — khong gom sua noi bo, khong gom vat tu. Khi dung phai NOI RO dinh nghia nay trong cau tra loi. Cau hoi "chi phi sua chua" chung chung ma khong noi ro sua ngoai -> uu tien cost_overview de tra du 3 loai, tranh gay hieu nham.',
-    '- cost_by_plant(args:{metric?:total_cost|purchase_cost|distribution_cost|repair_cost, period?:week|month}): XEP HANG chi phi TUYET DOI theo TUNG CO SO trong ky (cao -> thap). BAT BUOC dung khi hoi "co so nao ton/chi nhieu nhat", "chi phi cao nhat o dau", "so sanh chi phi cac co so". Mac dinh metric=total_cost neu cau hoi khong noi ro loai. PHAI doc dinhNghia/khongBaoGom trong ket qua: total_cost CHI gom sua ngoai hoan tat + cap phat, KHONG gom mua vat tu nhap kho. Ket qua total_cost=0 KHONG duoc ket luan chi phi mua=0; muon danh gia mua phai goi cost_overview hoac purchase_analysis.',
+    '- cost_by_plant(args:{metric?:total_cost|purchase_cost|distribution_cost|repair_cost, period?:week|month}): XEP HANG chi phi theo TUNG CO SO trong ky (cao -> thap). BAT BUOC dung khi hoi "co so nao ton/chi nhieu nhat", "chi phi cao nhat o dau", "so sanh chi phi cac co so". Mac dinh metric=total_cost neu cau hoi khong noi ro loai. PHAI dung dinhNghia/khongBaoGom trong ket qua. Khong cong mua nhap kho CS1 vao tong van hanh. Ket qua total_cost=0 KHONG duoc ket luan chi phi mua=0; muon danh gia mua phai goi cost_overview hoac purchase_analysis.',
     '- purchase_analysis(args:{period:week|month, groupBy?:material|supplier, limit?}): chi phi MUA chi tiet ky nay vs ky truoc, phan ra theo VAT TU hoac NHA CUNG CAP.',
     '- purchase_analysis CHO 1 CO SO: truyen them plantName de loc chi phi mua cua RIENG co so do (loc o cap DONG vat tu). KHONG dung cost_variance(purchase_cost) cho 1 co so.',
     '- purchase_orders(args:{search?, orderCode?, supplierName?, plantName?, status?, period?:week|month, limit?}): tra cuu DON HANG. Truyen orderCode/search de SOI SAU 1 don (tung dong vat tu, SL dat/nhan).',

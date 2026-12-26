@@ -35,7 +35,7 @@ import { NextFunction, Request, Response } from 'express';
 import { StatusCodes } from 'http-status-codes';
 import mongoose, { ClientSession } from 'mongoose';
 
-const EPSILON = 0.000000001;
+import { assignmentScope, custodyTotals, EPSILON, outstandingExpression, serializeTotals } from './material-custody.metrics';
 const GLOBAL_ROLES = new Set<string>([USER_ROLE.ADMIN, USER_ROLE.DIRECTOR]);
 const getCustodyPagination = (query: Record<string, any>, maximum = 200) =>
     getPagination({
@@ -55,7 +55,7 @@ const parseDate = (value?: string | Date | null) => {
 const toIso = (value?: Date | string | null) => (value ? new Date(value).toISOString() : undefined);
 
 const getOutstanding = (assignment: any) =>
-    Math.max(
+    Number(Math.max(
         0,
         Number(assignment.quantityIssued || 0) -
             Number(assignment.quantityReturnedUsable || 0) -
@@ -63,21 +63,7 @@ const getOutstanding = (assignment: any) =>
             Number(assignment.quantityReturnedDamaged || 0) -
             Number(assignment.quantityLost || 0) -
             Number(assignment.quantityTransferred || 0)
-    );
-
-const resolutionTotalExpression = {
-    $add: [
-        { $ifNull: ['$quantityReturnedUsable', 0] },
-        { $ifNull: ['$quantityReturnedRepair', 0] },
-        { $ifNull: ['$quantityReturnedDamaged', 0] },
-        { $ifNull: ['$quantityLost', 0] },
-        { $ifNull: ['$quantityTransferred', 0] },
-    ],
-};
-
-const outstandingExpression = {
-    $max: [0, { $subtract: [{ $ifNull: ['$quantityIssued', 0] }, resolutionTotalExpression] }],
-};
+    ).toFixed(6));
 
 const resolvePlantId = (req: Request, requestedPlantId?: unknown) => {
     const ownPlantId = getUserPlantId(req);
@@ -128,8 +114,8 @@ const serializeCampaign = (input: any, stats?: any) => ({
     assignmentCount: Number(stats?.assignmentCount || 0),
     issuedQuantity: Number(stats?.issuedQuantity || 0),
     transferredInQuantity: Number(stats?.transferredInQuantity || 0),
-    outstandingQuantity: Number(stats?.outstandingQuantity || 0),
-    holderCount: Number(stats?.holderCount || 0),
+    ...serializeTotals(stats),
+    holderCount: serializeTotals(stats).activeHolderCount,
     createdAt: toIso(input.createdAt),
     updatedAt: toIso(input.updatedAt),
 });
@@ -772,6 +758,21 @@ export const createCampaign = async (req: Request, res: Response, _next: NextFun
     );
 };
 
+const campaignTotals = (plantId: string, campaignIds: mongoose.Types.ObjectId[], now: Date) =>
+    MaterialCustodyAssignment.aggregate([
+        { $match: { plantId: new mongoose.Types.ObjectId(plantId), campaignId: { $in: campaignIds }, isDeleted: { $ne: true } } },
+        { $addFields: { outstanding: outstandingExpression } },
+        {
+            $group: {
+                _id: '$campaignId',
+                assignmentCount: { $sum: 1 },
+                issuedQuantity: { $sum: { $cond: [{ $eq: ['$sourceType', 'custody_transfer'] }, 0, '$quantityIssued'] } },
+                transferredInQuantity: { $sum: { $cond: [{ $eq: ['$sourceType', 'custody_transfer'] }, '$quantityIssued', 0] } },
+                ...custodyTotals(now),
+            },
+        },
+    ]);
+
 export const listCampaigns = async (req: Request, res: Response, _next: NextFunction) => {
     const plantId = resolvePlantId(req, req.query.plantId);
     const { page, limit, skip } = getCustodyPagination(req.query, 100);
@@ -785,34 +786,7 @@ export const listCampaigns = async (req: Request, res: Response, _next: NextFunc
         MaterialUsageCampaign.countDocuments(filter),
     ]);
     const ids = campaigns.map((campaign: any) => campaign._id);
-    const stats = ids.length
-        ? await MaterialCustodyAssignment.aggregate([
-              { $match: { campaignId: { $in: ids }, isDeleted: { $ne: true } } },
-              {
-                  $group: {
-                      _id: '$campaignId',
-                      assignmentCount: { $sum: 1 },
-                      issuedQuantity: {
-                          $sum: { $cond: [{ $eq: ['$sourceType', 'custody_transfer'] }, 0, '$quantityIssued'] },
-                      },
-                      transferredInQuantity: {
-                          $sum: { $cond: [{ $eq: ['$sourceType', 'custody_transfer'] }, '$quantityIssued', 0] },
-                      },
-                      outstandingQuantity: { $sum: outstandingExpression },
-                      holders: { $addToSet: { $ifNull: ['$recipientId', '$holderName'] } },
-                  },
-              },
-              {
-                  $project: {
-                      assignmentCount: 1,
-                      issuedQuantity: 1,
-                      transferredInQuantity: 1,
-                      outstandingQuantity: 1,
-                      holderCount: { $size: '$holders' },
-                  },
-              },
-          ])
-        : [];
+    const stats = ids.length ? await campaignTotals(plantId, ids, new Date()) : [];
     const statsById = new Map(stats.map((row: any) => [String(row._id), row]));
     return res.status(StatusCodes.OK).json(
         customResponse({
@@ -912,36 +886,32 @@ export const listAssignments = async (req: Request, res: Response, _next: NextFu
     const plantId = resolvePlantId(req, req.query.plantId);
     const { page, limit, skip } = getCustodyPagination(req.query);
     const effectiveLimit = Math.min(limit, 200);
-    const filter: Record<string, any> = { plantId, isDeleted: { $ne: true } };
-    if (req.query.status) filter.status = String(req.query.status);
-    if (req.query.campaignId) filter.campaignId = String(req.query.campaignId);
-    if (req.query.recipientId) filter.recipientId = String(req.query.recipientId);
-    if (req.query.materialId) filter.materialId = String(req.query.materialId);
-    if (req.query.onlyOutstanding === 'true') filter.$expr = { $gt: [outstandingExpression, EPSILON] };
-    const regex = buildSearchRegex(req.query.search, { flexibleWhitespace: true });
-    if (regex) {
-        filter.$or = [
-            { materialCode: regex },
-            { materialName: regex },
-            { holderCode: regex },
-            { holderName: regex },
-            { department: regex },
-            { lineName: regex },
-            { itemCode: regex },
-            { orderCode: regex },
-        ];
-    }
-    const [rows, total] = await Promise.all([
-        MaterialCustodyAssignment.find(filter)
-            .sort({ status: 1, dueAt: 1, issuedAt: -1 })
-            .skip(skip)
-            .limit(effectiveLimit)
-            .lean(),
-        MaterialCustodyAssignment.countDocuments(filter),
+    const now = new Date();
+    const filter = assignmentScope(plantId, req.query, now);
+    const [result] = await MaterialCustodyAssignment.aggregate([
+        { $match: filter },
+        { $addFields: {
+            outstanding: outstandingExpression,
+            sortDue: { $ifNull: ['$dueAt', new Date('9999-12-31')] },
+        } },
+        { $addFields: { open: { $gt: ['$outstanding', EPSILON] } } },
+        { $facet: {
+            rows: [{ $sort: { open: -1, sortDue: 1, issuedAt: -1, _id: 1 } }, { $skip: skip }, { $limit: effectiveLimit }],
+            totals: [{ $group: { _id: null, count: { $sum: 1 }, ...custodyTotals(now) } }],
+        } },
     ]);
+    const totals = result.totals[0];
+    const selected = filter.campaignId
+        ? await MaterialUsageCampaign.findOne({ _id: String(filter.campaignId), plantId, isDeleted: { $ne: true } })
+              .select('campaignCode itemCode').lean()
+        : null;
     return res.status(StatusCodes.OK).json(
         customResponse({
-            data: buildPaginatedResponse(rows.map(serializeAssignment), total, page, effectiveLimit),
+            data: {
+                ...buildPaginatedResponse(result.rows.map(serializeAssignment), totals?.count || 0, page, effectiveLimit),
+                summary: serializeTotals(totals),
+                campaignLabel: selected ? [selected.itemCode, selected.campaignCode].join(' · ') : undefined,
+            },
             message: 'Lay so theo doi vat tu dang su dung thanh cong',
             status: StatusCodes.OK,
             success: true,
@@ -987,86 +957,115 @@ const refreshAssignmentStatus = (assignment: any, campaignStatus?: string) => {
     }
 };
 
-export const resolveAssignment = async (req: Request, res: Response, _next: NextFunction) => {
-    const session = await mongoose.startSession();
-    session.startTransaction();
-    let assignment: any;
-    try {
-        assignment = await MaterialCustodyAssignment.findOne({ _id: req.params.id, isDeleted: { $ne: true } }).session(
-            session
-        );
-        if (!assignment) throw new NotFoundError('Khong tim thay dong vat tu dang su dung');
-        assertPlantAccess(req, assignment.plantId);
-        const quantity = Number(req.body.quantity);
-        const outstanding = getOutstanding(assignment);
-        assertCustodyQuantity(quantity, assignment.trackingMode, outstanding);
-        const occurredAt = parseDate(req.body.occurredAt) || new Date();
-        assertCustodyOccurredAt(occurredAt, assignment.issuedAt);
-        updateAssignmentResolution(assignment, req.body.resolution, quantity);
-        const campaign = await MaterialUsageCampaign.findById(assignment.campaignId).session(session);
-        refreshAssignmentStatus(assignment, campaign?.status);
-        assignment.updatedBy = req.userId as any;
-        await assignment.save({ session });
+const recordResolution = async (
+    req: Request, session: ClientSession, id: string,
+    body: { quantity: number; resolution: string; note?: string; occurredAt?: string; evidenceUrls?: string[] },
+    campaignId?: string
+) => {
+    const assignment = await MaterialCustodyAssignment.findOne({ _id: id, isDeleted: { $ne: true } }).session(session);
+    if (!assignment) throw new NotFoundError('Khong tim thay dong vat tu dang su dung');
+    assertPlantAccess(req, assignment.plantId);
+    if (campaignId && (String(assignment.campaignId) !== campaignId ||
+        Math.abs(getOutstanding(assignment) - body.quantity) > EPSILON)) {
+        throw new BadRequestError('Đợt hoặc số lượng còn giữ đã thay đổi. Vui lòng kiểm tra lại.');
+    }
+    const quantity = Number(body.quantity);
+    const outstanding = getOutstanding(assignment);
+    assertCustodyQuantity(quantity, assignment.trackingMode, outstanding);
+    const occurredAt = parseDate(body.occurredAt) || new Date();
+    assertCustodyOccurredAt(occurredAt, assignment.issuedAt);
+    updateAssignmentResolution(assignment, body.resolution, quantity);
+    const campaign = await MaterialUsageCampaign.findById(assignment.campaignId).session(session);
+    refreshAssignmentStatus(assignment, campaign?.status);
+    assignment.updatedBy = req.userId as any;
+    await assignment.save({ session });
 
-        const bucket = ({ usable: 'available', repair: 'repair', damaged: 'damaged' } as Record<string, string>)[
-            req.body.resolution
-        ];
-        if (bucket) {
-            const pool: any =
-                (await ReusableMaterialStock.findOne({
-                    plantId: assignment.plantId,
-                    materialId: assignment.materialId,
-                }).session(session)) ||
-                new ReusableMaterialStock({ plantId: assignment.plantId, materialId: assignment.materialId });
-            const referenceValue = quantity * assignment.unitPrice;
-            pool[`${bucket}ReferenceValue`] = addReferenceValue(
-                pool[`${bucket}Quantity`],
-                pool[`${bucket}ReferenceValue`],
-                referenceValue
-            );
-            pool[`${bucket}Quantity`] = Number((pool[`${bucket}Quantity`] + quantity).toFixed(6));
-            pool.lastMovementAt = new Date();
-            await pool.save({ session });
-            await ReusableMaterialMovement.create(
-                [
-                    {
-                        plantId: assignment.plantId,
-                        materialId: assignment.materialId,
-                        assignmentId: assignment._id,
-                        type: 'return',
-                        toBucket: bucket,
-                        quantity,
-                        referenceValue,
-                        note: req.body.note,
-                        performedBy: req.userId,
-                        occurredAt,
-                    },
-                ],
-                { session }
-            );
-        }
-        await MaterialCustodyMovement.create(
+    const bucket = ({ usable: 'available', repair: 'repair', damaged: 'damaged' } as Record<string, string>)[
+        body.resolution
+    ];
+    if (bucket) {
+        const pool: any =
+            (await ReusableMaterialStock.findOne({
+                plantId: assignment.plantId,
+                materialId: assignment.materialId,
+            }).session(session)) ||
+            new ReusableMaterialStock({ plantId: assignment.plantId, materialId: assignment.materialId });
+        // Mixing unpriced returns with priced stock must not silently lower the next issue price.
+        const referenceValue = assignment.unitPrice > 0 ? quantity * assignment.unitPrice : undefined;
+        pool[`${bucket}ReferenceValue`] = referenceValue === undefined ? undefined : addReferenceValue(
+            pool[`${bucket}Quantity`],
+            pool[`${bucket}ReferenceValue`],
+            referenceValue
+        );
+        pool[`${bucket}Quantity`] = Number((pool[`${bucket}Quantity`] + quantity).toFixed(6));
+        pool.lastMovementAt = new Date();
+        await pool.save({ session });
+        await ReusableMaterialMovement.create(
             [
                 {
                     plantId: assignment.plantId,
-                    assignmentId: assignment._id,
-                    campaignId: assignment.campaignId,
                     materialId: assignment.materialId,
-                    recipientId: assignment.recipientId,
-                    type:
-                        req.body.resolution === MATERIAL_CUSTODY_RESOLUTION.LOST
-                            ? MATERIAL_CUSTODY_MOVEMENT_TYPE.LOSS
-                            : MATERIAL_CUSTODY_MOVEMENT_TYPE.RETURN,
-                    resolution: req.body.resolution,
+                    assignmentId: assignment._id,
+                    type: 'return',
+                    toBucket: bucket,
                     quantity,
-                    note: req.body.note?.trim() || undefined,
-                    evidenceUrls: req.body.evidenceUrls || [],
+                    referenceValue,
+                    note: body.note,
                     performedBy: req.userId,
                     occurredAt,
                 },
             ],
             { session }
         );
+    }
+    await MaterialCustodyMovement.create(
+        [
+            {
+                plantId: assignment.plantId,
+                assignmentId: assignment._id,
+                campaignId: assignment.campaignId,
+                materialId: assignment.materialId,
+                recipientId: assignment.recipientId,
+                type:
+                    body.resolution === MATERIAL_CUSTODY_RESOLUTION.LOST
+                        ? MATERIAL_CUSTODY_MOVEMENT_TYPE.LOSS
+                        : MATERIAL_CUSTODY_MOVEMENT_TYPE.RETURN,
+                resolution: body.resolution,
+                quantity,
+                note: body.note?.trim() || undefined,
+                evidenceUrls: body.evidenceUrls || [],
+                performedBy: req.userId,
+                occurredAt,
+            },
+        ],
+        { session }
+    );
+    return assignment;
+};
+
+export const returnUsableBatch = async (req: Request, res: Response) => {
+    const { campaignId, items, note } = req.body;
+    await mongoose.connection.transaction(async (session) => {
+        const campaign = await MaterialUsageCampaign.findOne({
+            _id: campaignId, isDeleted: { $ne: true }, status: { $in: ['active', 'recalling'] },
+        }).session(session);
+        if (!campaign) throw new BadRequestError('Đợt mã hàng đã đóng hoặc không tồn tại');
+        assertPlantAccess(req, campaign.plantId);
+        for (const item of items) {
+            await recordResolution(req, session, item.id, {
+                quantity: item.quantity, resolution: 'usable', note,
+            }, campaignId);
+        }
+    });
+    return res.status(StatusCodes.OK).json({ count: items.length });
+};
+
+export const resolveAssignment = async (req: Request, res: Response, _next: NextFunction) => {
+    const session = await mongoose.startSession();
+    session.startTransaction();
+    let assignment;
+    try {
+        assignment = await recordResolution(req, session, String(req.params.id), req.body);
         await session.commitTransaction();
     } catch (error) {
         await session.abortTransaction();
@@ -1290,7 +1289,7 @@ export const transferAssignment = async (req: Request, res: Response, _next: Nex
                 quantityIssued: quantity,
                 unitPrice: source.unitPrice,
                 issuedAt,
-                dueAt,
+                dueAt: dueAt ?? (String(source.campaignId) === String(campaign._id) ? source.dueAt : undefined),
                 note: req.body.note?.trim() || undefined,
             },
             performedBy: req.userId,
@@ -1471,35 +1470,9 @@ export const getSummary = async (req: Request, res: Response, _next: NextFunctio
                 $group: {
                     _id: null,
                     totalAssignments: { $sum: 1 },
-                    openAssignments: { $sum: { $cond: [{ $gt: ['$outstanding', EPSILON] }, 1, 0] } },
-                    overdueAssignments: {
-                        $sum: {
-                            $cond: [
-                                {
-                                    $and: [
-                                        { $gt: ['$outstanding', EPSILON] },
-                                        { $ne: ['$dueAt', null] },
-                                        { $lt: ['$dueAt', now] },
-                                    ],
-                                },
-                                1,
-                                0,
-                            ],
-                        },
-                    },
-                    outstandingQuantity: { $sum: '$outstanding' },
-                    outstandingValue: { $sum: { $multiply: ['$outstanding', { $ifNull: ['$unitPrice', 0] }] } },
+                    ...custodyTotals(now),
                     lostQuantity: { $sum: { $ifNull: ['$quantityLost', 0] } },
                     damagedQuantity: { $sum: { $ifNull: ['$quantityReturnedDamaged', 0] } },
-                    holders: {
-                        $addToSet: {
-                            $cond: [
-                                { $gt: ['$outstanding', EPSILON] },
-                                { $ifNull: ['$recipientId', '$holderName'] },
-                                null,
-                            ],
-                        },
-                    },
                 },
             },
         ]),
@@ -1522,18 +1495,13 @@ export const getSummary = async (req: Request, res: Response, _next: NextFunctio
         MaterialRecipient.countDocuments({ plantId, isDeleted: { $ne: true }, isActive: { $ne: false } }),
     ]);
     const assignments = assignmentStats[0] || {};
-    const holders = (assignments.holders || []).filter(Boolean);
     const pool = poolStats[0] || {};
     const campaigns = Object.fromEntries(campaignCounts.map((row: any) => [row._id, row.count]));
     return res.status(StatusCodes.OK).json(
         customResponse({
             data: {
                 totalAssignments: Number(assignments.totalAssignments || 0),
-                openAssignments: Number(assignments.openAssignments || 0),
-                overdueAssignments: Number(assignments.overdueAssignments || 0),
-                outstandingQuantity: Number(assignments.outstandingQuantity || 0),
-                outstandingValue: Number(assignments.outstandingValue || 0),
-                activeHolderCount: holders.length,
+                ...serializeTotals(assignments),
                 lostQuantity: Number(assignments.lostQuantity || 0),
                 damagedQuantity: Number(assignments.damagedQuantity || 0),
                 reusableMaterialCount: Number(pool.materialCount || 0),
@@ -1553,28 +1521,17 @@ export const getSummary = async (req: Request, res: Response, _next: NextFunctio
 
 export const exportMaterialCustodyReport = async (req: Request, res: Response, _next: NextFunction) => {
     const plantId = resolvePlantId(req, req.query.plantId);
-    const plantObjectId = new mongoose.Types.ObjectId(plantId);
-    const assignmentFilter: Record<string, any> = { plantId, isDeleted: { $ne: true } };
-    if (req.query.status) assignmentFilter.status = String(req.query.status);
-    if (req.query.campaignId) assignmentFilter.campaignId = String(req.query.campaignId);
-    const regex = buildSearchRegex(req.query.search, { flexibleWhitespace: true });
-    if (regex) {
-        assignmentFilter.$or = [
-            { materialCode: regex },
-            { materialName: regex },
-            { holderCode: regex },
-            { holderName: regex },
-            { department: regex },
-            { lineName: regex },
-            { itemCode: regex },
-            { orderCode: regex },
-        ];
-    }
+    const now = new Date();
+    const assignmentFilter = assignmentScope(plantId, req.query, now);
+    const campaignFilter = {
+        plantId: new mongoose.Types.ObjectId(plantId), isDeleted: { $ne: true },
+        ...(assignmentFilter.campaignId ? { _id: new mongoose.Types.ObjectId(String(assignmentFilter.campaignId)) } : {}),
+    };
 
     const [plant, assignmentRows, campaignRows, poolRows, assignmentStats, campaignCounts] = await Promise.all([
         Plant.findById(plantId).select('name code').lean(),
         MaterialCustodyAssignment.find(assignmentFilter).sort({ status: 1, dueAt: 1, issuedAt: -1 }).lean(),
-        MaterialUsageCampaign.find({ plantId, isDeleted: { $ne: true } })
+        MaterialUsageCampaign.find(campaignFilter)
             .sort({ startedAt: -1 })
             .lean(),
         ReusableMaterialStock.find({ plantId })
@@ -1582,76 +1539,19 @@ export const exportMaterialCustodyReport = async (req: Request, res: Response, _
             .sort({ availableQuantity: -1 })
             .lean(),
         MaterialCustodyAssignment.aggregate([
-            { $match: { plantId: plantObjectId, isDeleted: { $ne: true } } },
+            { $match: assignmentFilter },
             { $addFields: { outstanding: outstandingExpression } },
-            {
-                $group: {
-                    _id: null,
-                    openAssignments: { $sum: { $cond: [{ $gt: ['$outstanding', EPSILON] }, 1, 0] } },
-                    overdueAssignments: {
-                        $sum: {
-                            $cond: [
-                                {
-                                    $and: [
-                                        { $gt: ['$outstanding', EPSILON] },
-                                        { $ne: ['$dueAt', null] },
-                                        { $lt: ['$dueAt', new Date()] },
-                                    ],
-                                },
-                                1,
-                                0,
-                            ],
-                        },
-                    },
-                    outstandingValue: { $sum: { $multiply: ['$outstanding', { $ifNull: ['$unitPrice', 0] }] } },
-                    holders: {
-                        $addToSet: {
-                            $cond: [
-                                { $gt: ['$outstanding', EPSILON] },
-                                { $ifNull: ['$recipientId', '$holderName'] },
-                                null,
-                            ],
-                        },
-                    },
-                },
-            },
+            { $group: { _id: null, ...custodyTotals(now) } },
         ]),
         MaterialUsageCampaign.aggregate([
-            { $match: { plantId: plantObjectId, isDeleted: { $ne: true } } },
+            { $match: campaignFilter },
             { $group: { _id: '$status', count: { $sum: 1 } } },
         ]),
     ]);
     if (!plant) throw new NotFoundError('Khong tim thay co so');
 
     const campaignIds = campaignRows.map((campaign: any) => campaign._id);
-    const campaignStats = campaignIds.length
-        ? await MaterialCustodyAssignment.aggregate([
-              { $match: { campaignId: { $in: campaignIds }, isDeleted: { $ne: true } } },
-              {
-                  $group: {
-                      _id: '$campaignId',
-                      assignmentCount: { $sum: 1 },
-                      issuedQuantity: {
-                          $sum: { $cond: [{ $eq: ['$sourceType', 'custody_transfer'] }, 0, '$quantityIssued'] },
-                      },
-                      transferredInQuantity: {
-                          $sum: { $cond: [{ $eq: ['$sourceType', 'custody_transfer'] }, '$quantityIssued', 0] },
-                      },
-                      outstandingQuantity: { $sum: outstandingExpression },
-                      holders: { $addToSet: { $ifNull: ['$recipientId', '$holderName'] } },
-                  },
-              },
-              {
-                  $project: {
-                      assignmentCount: 1,
-                      issuedQuantity: 1,
-                      transferredInQuantity: 1,
-                      outstandingQuantity: 1,
-                      holderCount: { $size: '$holders' },
-                  },
-              },
-          ])
-        : [];
+    const campaignStats = campaignIds.length ? await campaignTotals(plantId, campaignIds, now) : [];
     const statsByCampaign = new Map(campaignStats.map((row: any) => [String(row._id), row]));
     const assignments = assignmentRows.map(serializeAssignment);
     const campaigns = campaignRows.map((campaign: any) =>
@@ -1675,10 +1575,7 @@ export const exportMaterialCustodyReport = async (req: Request, res: Response, _
         campaigns,
         reusableStock,
         summary: {
-            openAssignments: Number(baseStats.openAssignments || 0),
-            overdueAssignments: Number(baseStats.overdueAssignments || 0),
-            activeHolderCount: (baseStats.holders || []).filter(Boolean).length,
-            outstandingValue: Number(baseStats.outstandingValue || 0),
+            ...serializeTotals(baseStats),
             reusableAvailableQuantity: reusableStock.reduce((sum, row) => sum + row.availableQuantity, 0),
             reusableRepairQuantity: reusableStock.reduce((sum, row) => sum + row.repairQuantity, 0),
             reusableDamagedQuantity: reusableStock.reduce((sum, row) => sum + row.damagedQuantity, 0),

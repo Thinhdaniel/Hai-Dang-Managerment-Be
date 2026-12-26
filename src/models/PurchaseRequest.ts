@@ -8,6 +8,8 @@ const PurchaseRequestItemSchema = new mongoose.Schema(
         },
         materialName: { type: String, trim: true },
         unit: { type: String, trim: true },
+        stockUnit: { type: String, trim: true },
+        unitsPerPurchase: { type: Number, min: 1, validate: Number.isSafeInteger },
         // ── Spec mới ──────────────────────────────────────────────
         proposedBy: { type: String, trim: true },
         purpose: { type: String, trim: true },

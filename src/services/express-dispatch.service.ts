@@ -96,9 +96,11 @@ export const expressDispatch = async (req: Request, res: Response, next: NextFun
         const orderSupplierId = uniqueSupplierIds.length === 1 ? processedItems[0].supplierId : undefined;
         const orderSupplierName = uniqueSupplierIds.length === 1 ? processedItems[0].supplierName : undefined;
 
+        const receivedAt = new Date();
         const [order] = await PurchaseOrder.create([{
             orderCode,
             status: 'received',
+            plantId: CS1_OID,
             supplierId: orderSupplierId,
             supplierName: orderSupplierName,
             items: processedItems.map((i) => ({
@@ -106,6 +108,11 @@ export const expressDispatch = async (req: Request, res: Response, next: NextFun
                 unit: i.unit.trim(),
                 quantityOrdered: i.qty,
                 quantityRequested: i.qty,
+                quantityReceived: i.qty,
+                receipts: [{ at: receivedAt, quantity: i.qty }],
+                inventoryStatus: 'skipped',
+                inventorySkipReason: 'express_dispatch',
+                receiveStatus: 'received',
                 unitPrice: i.price,
                 totalPrice: i.totalPrice,
                 vatRate: i.vat,
@@ -119,7 +126,7 @@ export const expressDispatch = async (req: Request, res: Response, next: NextFun
             totalWithVat: grandWithVat,
             createdBy: req.userId,
             receivedBy: req.userId,
-            receivedAt: new Date(),
+            receivedAt,
             note: note?.trim() || undefined,
         }], { session });
 

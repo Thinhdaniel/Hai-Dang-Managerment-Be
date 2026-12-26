@@ -2,6 +2,7 @@ import * as distributionService from '@/services/distribution.service';
 import asyncHandler from '@/utils/asyncHandler';
 import { NextFunction, Request, Response } from 'express';
 
+export const getQuickIssueOptions = asyncHandler(distributionService.getQuickIssueOptions);
 export const getAllDistributionRecords = asyncHandler(async (req: Request, res: Response, next: NextFunction) => {
     return await distributionService.getAllDistributionRecords(req, res, next);
 });

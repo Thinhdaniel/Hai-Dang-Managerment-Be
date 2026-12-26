@@ -3,6 +3,7 @@ import Material from '@/models/Material';
 import Supplier from '@/models/Supplier';
 import type { ClientSession } from 'mongoose';
 import { computeLineTotal, toId } from './material-workflow.helpers';
+import { purchaseUnits } from './material-policy';
 
 type MaterialMap = Map<string, any>;
 type SupplierMap = Map<string, any>;
@@ -114,7 +115,8 @@ export const buildPurchaseOrderItems = ({ items, materialsMap }: { items: any[];
         return {
             materialId: material._id,
             materialName: material.name,
-            unit: item.unit?.trim() || material.unit,
+            ...purchaseUnits(material, item),
+            plantId: item.sourceLines?.[0]?.plantId,
             quantityRequested: quantity,
             quantityOrdered: quantity,
             quantityReceived: 0,

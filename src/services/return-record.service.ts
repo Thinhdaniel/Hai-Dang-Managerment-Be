@@ -2,164 +2,91 @@ import { BadRequestError, NotFoundError } from '@/errors/customError';
 import PurchaseOrder from '@/models/PurchaseOrder';
 import ReturnRecord from '@/models/ReturnRecord';
 import { returnRecordRepository } from '@/repositories/return-record.repository';
-import { applyStockMovement, generateDocumentCode } from '@/services/material-workflow.helpers';
+import { applyStockMovement, generateDocumentCode, getUserPlantId } from '@/services/material-workflow.helpers';
 import { buildPaginatedResponse, getPagination } from '@/utils/pagination';
 import customResponse from '@/utils/response';
 import mongoose from 'mongoose';
 import { NextFunction, Request, Response } from 'express';
 import { StatusCodes } from 'http-status-codes';
 
-const normalizeReturnMaterialName = (value?: string) => value?.trim().replace(/\s+/g, ' ').toLowerCase() || '';
-
-const getReturnItemKey = (item: any) => {
-    if (item.materialId) return String(item.materialId);
-    return normalizeReturnMaterialName(item.materialName);
-};
+import { lineValue, money, receivedQuantity, returnLineIndex, validQuantity } from './material-ledger';
+import { stockQuantity } from './material-policy';
 
 export const createReturnRecord = async (req: Request, res: Response, next: NextFunction) => {
     const { purchaseOrderId, items, note, returnedAt } = req.body;
-
-    const po = await PurchaseOrder.findOne({ _id: purchaseOrderId, isDeleted: { $ne: true } }).lean();
-    if (!po) throw new NotFoundError('Không tìm thấy đơn đặt hàng');
-    if ((po as any).status !== 'received')
-        throw new BadRequestError('Chỉ có thể trả hàng cho đơn đã nhận (status=received)');
-
-    const mainPlantId = process.env.MAIN_PLANT_ID;
-    if (!mainPlantId) throw new BadRequestError('Chưa cấu hình MAIN_PLANT_ID');
-
-    if (!Array.isArray(items) || !items.length)
-        throw new BadRequestError('Phải có ít nhất 1 mặt hàng trả');
-
-    // Build items + tính tiền — map supplierId từ PO items
-    const poItems: any[] = (po as any).items ?? [];
-    const returnableByKey = new Map<string, number>();
-    const poItemByKey = new Map<string, any>();
-
-    poItems.forEach((item) => {
-        const key = getReturnItemKey(item);
-        if (!key) return;
-
-        const returnableQuantity = Number(item.quantityReceived ?? item.quantityOrdered ?? item.quantityRequested ?? 0);
-        returnableByKey.set(key, Number(((returnableByKey.get(key) ?? 0) + returnableQuantity).toFixed(2)));
-        if (!poItemByKey.has(key)) {
-            poItemByKey.set(key, item);
-        }
-    });
-
-    const existingReturns = await ReturnRecord.find({
-        purchaseOrderId,
-        isDeleted: { $ne: true },
-    })
-        .select('items')
-        .lean();
-
-    const returnedByKey = new Map<string, number>();
-    existingReturns.forEach((record: any) => {
-        (record.items ?? []).forEach((item: any) => {
-            const key = getReturnItemKey(item);
-            if (!key) return;
-            returnedByKey.set(key, Number(((returnedByKey.get(key) ?? 0) + Number(item.quantityReturned ?? 0)).toFixed(2)));
-        });
-    });
-
-    const requestedReturnByKey = new Map<string, number>();
-    items.forEach((item: any) => {
-        const key = getReturnItemKey(item);
-        if (!key) {
-            throw new BadRequestError('Dong tra hang thieu thong tin vat tu');
-        }
-        requestedReturnByKey.set(key, Number(((requestedReturnByKey.get(key) ?? 0) + Number(item.quantityReturned ?? 0)).toFixed(2)));
-    });
-
-    requestedReturnByKey.forEach((requestedQty, key) => {
-        const returnableQty = returnableByKey.get(key) ?? 0;
-        if (returnableQty <= 0) {
-            const itemName = items.find((item: any) => getReturnItemKey(item) === key)?.materialName || key;
-            throw new BadRequestError(`Vat tu "${itemName}" khong nam trong don mua hoac chua co so luong da nhan`);
-        }
-
-        const alreadyReturnedQty = returnedByKey.get(key) ?? 0;
-        const remainingQty = Number((returnableQty - alreadyReturnedQty).toFixed(2));
-        if (requestedQty > remainingQty) {
-            const itemName =
-                poItemByKey.get(key)?.materialName ||
-                items.find((item: any) => getReturnItemKey(item) === key)?.materialName ||
-                key;
-            throw new BadRequestError(
-                `So luong tra cua "${itemName}" vuot qua so luong con duoc tra: con ${remainingQty}, yeu cau ${requestedQty}`
-            );
-        }
-    });
-
-    const builtItems = items.map((item: any, idx: number) => {
-        const qty = Number(item.quantityReturned ?? 0);
-        if (qty <= 0) throw new BadRequestError(`Dòng ${idx + 1}: số lượng trả phải > 0`);
-        const price = Number(item.unitPrice ?? 0);
-        const vatRate = Number(item.vatRate ?? 0);
-        const refundAmount = Number((qty * price).toFixed(2));
-        const refundWithVat = Number((refundAmount * (1 + vatRate / 100)).toFixed(2));
-
-        // Tìm supplierId từ PO item tương ứng (match theo materialId hoặc materialName)
-        const poItem = poItemByKey.get(getReturnItemKey(item));
-
-        return {
-            materialId: item.materialId || undefined,
-            materialName: item.materialName?.trim() || '',
-            unit: item.unit?.trim() || '',
-            supplierId: poItem?.supplierId || undefined,
-            supplierName: poItem?.supplierName || item.supplierName || undefined,
-            quantityReturned: qty,
-            unitPrice: price,
-            vatRate,
-            refundAmount,
-            refundWithVat,
-            reason: item.reason?.trim() || undefined,
-        };
-    });
-
-    const totalRefund = Number(builtItems.reduce((s, i) => s + i.refundAmount, 0).toFixed(2));
-    const totalRefundWithVat = Number(builtItems.reduce((s, i) => s + i.refundWithVat, 0).toFixed(2));
-
-    const returnCode = await generateDocumentCode({ model: ReturnRecord, field: 'returnCode', prefix: 'TH' });
-
+    if (!Array.isArray(items) || !items.length || !mongoose.isValidObjectId(purchaseOrderId)) {
+        throw new BadRequestError('Chọn đơn và ít nhất một dòng cần trả');
+    }
+    const at = returnedAt ? new Date(returnedAt) : new Date();
+    if (!Number.isFinite(at.getTime())) throw new BadRequestError('Ngày trả không hợp lệ');
     const session = await mongoose.startSession();
-    session.startTransaction();
+    let returnCode = '';
     try {
-        // Trừ tồn kho CS1 cho từng item
-        for (const item of builtItems) {
-            if (!item.materialId) continue;
-            await applyStockMovement({
-                materialId: String(item.materialId),
-                materialName: item.materialName,
-                plantId: mainPlantId,
-                quantity: -item.quantityReturned,
-                type: 'export',
-                relatedType: 'manual',
-                performedBy: req.userId,
-                note: `Trả hàng NCC - ${returnCode}`,
-                session,
+        await session.withTransaction(async () => {
+            // Serialize competing returns even for items without stock movements.
+            const po = await PurchaseOrder.findOneAndUpdate(
+                { _id: purchaseOrderId, isDeleted: { $ne: true } },
+                { $inc: { returnRevision: 1 } }, { session, returnDocument: 'after' }
+            ).lean();
+            if (!po) throw new NotFoundError('Không tìm thấy đơn đặt hàng');
+            if (po.status !== 'received') throw new BadRequestError('Chỉ trả hàng cho đơn đã nhận');
+            const plantId = String(po.plantId || process.env.MAIN_PLANT_ID || '');
+            if (!plantId || (req.role !== 'admin' && getUserPlantId(req) !== plantId)) {
+                throw new BadRequestError('Chỉ trả hàng tại cơ sở đã nhập đơn này');
+            }
+            const previous = await ReturnRecord.find({ purchaseOrderId, isDeleted: { $ne: true } })
+                .select('items requestId').session(session).lean();
+            if (req.body.requestId && previous.some((r) => r.requestId === req.body.requestId)) {
+                throw new BadRequestError('Phiếu trả đã được ghi nhận, vui lòng tải lại');
+            }
+            const remaining = po.items.map((item) => receivedQuantity(po, item));
+            for (const record of previous) {
+                for (const row of record.items) {
+                    const index = returnLineIndex(po.items, row);
+                    if (index < 0) throw new BadRequestError('Phiếu trả cũ chưa rõ dòng mua. Cần đối chiếu trước khi trả tiếp.');
+                    remaining[index] = money(remaining[index] - row.quantityReturned);
+                }
+            }
+            const builtItems = items.map((row: any) => {
+                const index = returnLineIndex(po.items, row);
+                if (index < 0) throw new BadRequestError('Vui lòng chọn đúng dòng trên đơn mua');
+                const source = po.items[index];
+                const qty = validQuantity(row.quantityReturned);
+                if (qty > remaining[index]) throw new BadRequestError('Trả vượt số lượng còn lại: ' + source.materialName);
+                remaining[index] = money(remaining[index] - qty);
+                if ((row.unitPrice != null && Number(row.unitPrice) !== source.unitPrice) ||
+                    (row.vatRate != null && Number(row.vatRate) !== source.vatRate)) {
+                    throw new BadRequestError('Đơn giá hoặc VAT không khớp đơn gốc, vui lòng tải lại');
+                }
+                return {
+                    sourceItemIndex: index, materialId: source.materialId, materialName: source.materialName,
+                    unit: source.unit, supplierId: source.supplierId || po.supplierId,
+                    supplierName: source.supplierName || po.supplierName, quantityReturned: qty,
+                    unitPrice: source.unitPrice, vatRate: source.vatRate, reason: row.reason?.trim(),
+                    refundAmount: money(qty * source.unitPrice), refundWithVat: lineValue(source, qty),
+                };
             });
-        }
-
-        await ReturnRecord.create([{
-            returnCode,
-            purchaseOrderId: po._id,
-            purchaseOrderCode: (po as any).orderCode,
-            supplierId: (po as any).supplierId || undefined,
-            supplierName: (po as any).supplierName || undefined,
-            plantId: mainPlantId,
-            items: builtItems,
-            totalRefund,
-            totalRefundWithVat,
-            returnedBy: req.userId,
-            returnedAt: returnedAt ? new Date(returnedAt) : new Date(),
-            note: note?.trim() || undefined,
-        }], { session });
-
-        await session.commitTransaction();
-    } catch (err) {
-        await session.abortTransaction();
-        throw err;
+            returnCode = await generateDocumentCode({ model: ReturnRecord, field: 'returnCode', prefix: 'TH', session });
+            const [record] = await ReturnRecord.create([{
+                requestId: req.body.requestId, returnCode, purchaseOrderId: po._id, purchaseOrderCode: po.orderCode,
+                supplierId: po.supplierId, supplierName: po.supplierName, plantId, items: builtItems,
+                totalRefund: money(builtItems.reduce((s, i) => s + i.refundAmount, 0)),
+                totalRefundWithVat: money(builtItems.reduce((s, i) => s + i.refundWithVat, 0)),
+                returnedBy: req.userId, returnedAt: at, note: note?.trim(),
+            }], { session });
+            for (const item of builtItems) {
+                const source = po.items[item.sourceItemIndex];
+                if (!source.quantityInventoried && source.inventoryStatus === 'skipped') continue;
+                if (!item.materialId || !(source.quantityInventoried >= receivedQuantity(po, source))) {
+                    throw new BadRequestError('Cần đối chiếu nhập tồn trước khi trả: ' + item.materialName);
+                }
+                await applyStockMovement({
+                    materialId: String(item.materialId), materialName: item.materialName || '',
+                    plantId, quantity: -stockQuantity(source, item.quantityReturned), type: 'export', relatedId: String(record._id),
+                    relatedType: 'supplier_return', performedBy: req.userId, note: 'Trả hàng NCC - ' + returnCode, session,
+                });
+            }
+        });
     } finally {
         await session.endSession();
     }

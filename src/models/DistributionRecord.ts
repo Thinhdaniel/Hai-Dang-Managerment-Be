@@ -37,6 +37,7 @@ const DistributionRecordItemSchema = new mongoose.Schema(
         distributedDate: { type: Date },
         adjustReason: { type: String, trim: true },
         note: { type: String, trim: true },
+        issuePolicy: { type: String, enum: ['consumable', 'replacement', 'recoverable'] },
         reuseTrackingMode: {
             type: String,
             enum: Object.values(MATERIAL_REUSE_TRACKING_MODE),
@@ -88,6 +89,9 @@ const DistributionRecordSchema = new mongoose.Schema(
             type: [DistributionRecordItemSchema],
             default: [],
         },
+        priceCompletedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+        requestId: { type: String, trim: true },
+        priceCompletedAt: Date,
         status: {
             type: String,
             enum: ['draft', 'pending', 'processing', 'distributed', 'confirmed'],
@@ -142,6 +146,7 @@ DistributionRecordSchema.index(
     }
 );
 DistributionRecordSchema.index({ fromPlantId: 1, status: 1 });
+DistributionRecordSchema.index({ fromPlantId: 1, requestId: 1 }, { unique: true, partialFilterExpression: { requestId: { $type: 'string' } } });
 DistributionRecordSchema.index({ toPlantId: 1, status: 1 });
 DistributionRecordSchema.index({ purchaseOrderId: 1 });
 DistributionRecordSchema.index({ createdAt: -1 });

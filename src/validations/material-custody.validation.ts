@@ -35,6 +35,18 @@ export const openMaterialRecallSchema = z.object({
     note: zOptionalString(),
 });
 
+export const returnUsableBatchSchema = z.object({
+    campaignId: zObjectId('Đợt mã hàng'),
+    items: z.array(z.object({
+        id: zObjectId('Dòng thu hồi'),
+        quantity: z.number().positive(),
+    })).min(1).max(15).refine(
+        rows => new Set(rows.map(row => row.id.toLowerCase())).size === rows.length,
+        'Dòng thu hồi bị trùng'
+    ),
+    note: z.string().trim().max(500).optional(),
+});
+
 export const resolveMaterialCustodySchema = z.object({
     quantity: z.number().positive({ message: 'So luong xu ly phai lon hon 0' }),
     resolution: z.enum(['usable', 'repair', 'damaged', 'lost']),

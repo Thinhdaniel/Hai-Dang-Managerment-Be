@@ -1,4 +1,5 @@
 import { serializePlant, serializeUser } from './serializers';
+import { issuePolicyOf } from '@/services/material-policy';
 
 const toPlain = (value: any) => (typeof value?.toObject === 'function' ? value.toObject() : value);
 
@@ -42,6 +43,8 @@ export const serializeMaterial = (input: any) => {
         code: material?.code,
         category: material?.category,
         costType: material?.costType,
+        issuePolicy: issuePolicyOf(material),
+        purchasePack: material?.purchasePack,
         reuseTrackingMode: material?.reuseTrackingMode ?? 'none',
         defaultReturnDays: material?.defaultReturnDays ?? 0,
         conditionCheckRequired: material?.conditionCheckRequired === true,
@@ -107,6 +110,8 @@ const serializePurchaseRequestItem = (input: any) => {
         material,
         materialName: item?.materialName ?? material?.name,
         unit: item?.unit ?? material?.unit,
+        stockUnit: item?.stockUnit,
+        unitsPerPurchase: item?.unitsPerPurchase,
         proposedBy: item?.proposedBy,
         purpose: item?.purpose,
         plantId: toId(item?.plantId),
@@ -217,6 +222,8 @@ const serializePurchaseOrderItem = (input: any) => {
         materialId: toId(item?.materialId),
         materialName: item?.materialName,
         unit: item?.unit,
+        stockUnit: item?.stockUnit,
+        unitsPerPurchase: item?.unitsPerPurchase,
         quantityRequested: item?.quantityRequested ?? 0,
         quantityOrdered: item?.quantityOrdered ?? 0,
         quantityReceived: item?.quantityReceived ?? 0,
@@ -415,6 +422,7 @@ const serializeDistributionRecordItem = (input: any) => {
         adjustReason: item?.adjustReason,
         note: item?.note,
         reuseTrackingMode: item?.reuseTrackingMode ?? material?.reuseTrackingMode ?? 'none',
+        issuePolicy: item?.issuePolicy || issuePolicyOf(item),
         custodyAssignmentId: toId(item?.custodyAssignmentId),
     };
 };
@@ -455,6 +463,9 @@ export const serializeDistributionRecord = (input: any) => {
     return {
         id: toId(distribution),
         distributionCode: distribution?.distributionCode,
+        totalAmount: distribution?.totalAmount,
+        totalVatAmount: distribution?.totalVatAmount,
+        totalWithVat: distribution?.totalWithVat,
         distributionType: distribution?.distributionType ?? 'facility_transfer',
         fromPlantId: fromPlant?.id ?? toId(distribution?.fromPlantId),
         fromPlant,
@@ -480,6 +491,8 @@ export const serializeDistributionRecord = (input: any) => {
         holderCode: distribution?.holderCode,
         holderName: distribution?.holderName,
         usageCampaignId: toId(distribution?.usageCampaignId),
+        usageItemCode: distribution?.usageCampaignId?.itemCode,
+        usageCampaignCode: distribution?.usageCampaignId?.campaignCode,
         expectedReturnAt: toIso(distribution?.expectedReturnAt),
         targetDepartment: distribution?.targetDepartment,
         targetLine: distribution?.targetLine,
