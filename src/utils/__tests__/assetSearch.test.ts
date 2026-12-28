@@ -5,13 +5,62 @@ import { buildAssetSearchConditions, tokenizeAssetSearch } from '@/utils/assetSe
 const matchesAsset = (asset: Record<string, unknown>, search: string) =>
     buildAssetSearchConditions(search).every((condition) =>
         condition.$or.some((fieldCondition) =>
-            Object.entries(fieldCondition).some(([field, regex]) => regex.test(String(asset[field] ?? '')))
+            Object.entries(fieldCondition).every(([field, rule]) => {
+                const value = String(asset[field] ?? '');
+                return rule instanceof RegExp ? rule.test(value) : !rule.$not.test(value);
+            })
         )
     );
 
 test('chuẩn hóa dấu ngoặc nhưng giữ nguyên token mã máy', () => {
     assert.deepEqual(tokenizeAssetSearch('  2 kim (móc xích)  '), ['2', 'kim', 'móc', 'xích']);
     assert.deepEqual(tokenizeAssetSearch('2KMX-JUKI-HD-006'), ['2KMX-JUKI-HD-006']);
+});
+
+test('số kim không được ghép từ số thứ tự, serial, model hay một phần của số lớn hơn', () => {
+    const wrong = [
+        { name: 'Máy 1 kim', machineCode: '1K-JUKI-HD-002' },
+        { name: 'Máy 1 kim', serial: 'HZ12009' },
+        { name: 'Máy 1 kim', model: 'DDL-8700-2' },
+        { name: 'Máy 1 kim số 2' },
+        { name: 'Máy 12 kim' },
+        { name: 'Máy 1 kim', type: 'Máy 2 kim' },
+        { name: 'Máy 1K', type: 'Máy 2 kim' },
+        { name: 'Máy may', model: '2 kim' },
+    ];
+    for (const search of ['Máy 2 kim', 'may 2 KIM', '2 kim', '2kim', 'Máy 2K']) {
+        assert.deepEqual(
+            wrong.filter((a) => matchesAsset(a, search)),
+            [],
+            search
+        );
+    }
+    assert.equal(matchesAsset({ name: 'Máy 2 kim', serial: '121' }, 'Máy 1 kim'), false);
+});
+
+test('ưu tiên tên, dùng loại khi tên chung, nhận dạng cách viết tắt và khoảng trắng', () => {
+    const right = [
+        { name: 'Máy 2 kim (móc xích)', type: 'Máy 1 kim' },
+        { name: 'Máy 2K móc xích' },
+        { name: 'Máy 2kim' },
+        { name: '2 kim' },
+        { name: 'Máy may', type: 'Máy 2   kim' },
+        { name: 'Máy may', type: 'M2K' },
+    ];
+    for (const search of ['Máy 2 kim', 'may 2 KIM', '  2   kim ', '2kim', 'Máy 2K']) {
+        assert.deepEqual(
+            right.filter((a) => matchesAsset(a, search)),
+            right,
+            search
+        );
+    }
+});
+
+test('vẫn tra độc lập theo số, mã đầy đủ, thẻ cũ hoặc kết hợp số kim với mã hãng', () => {
+    const a = { name: 'Máy 1 kim', serial: '17205037', machineCode: '1K-JUKI-HD-002', legacyTagNumber: '2' };
+    for (const q of ['205', '1K-JUKI-HD-002', 'thẻ 2', 'Máy 1 kim JUKI']) assert.equal(matchesAsset(a, q), true);
+    assert.equal(matchesAsset(a, 'Máy 1 kim SIRUBA'), false);
+    assert.equal(matchesAsset({ name: 'Máy 1 kim', machineCode: '2KMX-JUKI-HD-006' }, '2KMX-JUKI-HD-006'), true);
 });
 
 test('khớp tên có dấu ngoặc giống cách trợ lý AI lọc theo từng token', () => {

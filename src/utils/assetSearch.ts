@@ -5,7 +5,7 @@ export const ASSET_SEARCH_FIELDS = ['name', 'machineCode', 'serial', 'type', 'mo
 type AssetSearchField = (typeof ASSET_SEARCH_FIELDS)[number] | 'legacyTagNumber';
 
 export type AssetSearchCondition = {
-    $or: Array<Partial<Record<AssetSearchField, RegExp>>>;
+    $or: Array<Partial<Record<AssetSearchField, RegExp>> | { name: { $not: RegExp }; type: RegExp }>;
 };
 
 const EDGE_PUNCTUATION = /^[()[\]{}.,;:!?"'“”‘’]+|[()[\]{}.,;:!?"'“”‘’]+$/g;
@@ -24,10 +24,6 @@ export const tokenizeAssetSearch = (value: unknown) => {
     ];
 };
 
-/**
- * UI danh sách và trợ lý AI phải dùng cùng một ngữ nghĩa tìm kiếm:
- * mỗi token xuất hiện ở ít nhất một trường máy, các token kết hợp theo AND.
- */
 export function getAssetTagSearch(value: unknown) {
     const raw = typeof value === 'string' ? value.trim() : '';
     const prefix = /^(?:(?:số|so)\s+)?(?:thẻ|the)(?:\s+treo)?(?:\s+(?:cũ|cu))?(?:\s*:\s*|\s+)(.+)$/iu.exec(raw);
@@ -36,17 +32,31 @@ export function getAssetTagSearch(value: unknown) {
     return { exact: new RegExp(`^${escapeRegExp(tag)}$`, 'i'), explicit: Boolean(prefix) };
 }
 
+// Số kim là một thuộc tính, không phải chữ số có thể lấy từ serial, model hoặc mã máy.
+const NEEDLE_PHRASE = /(?:^|\s)(?:m[áa]y\s+)?([1-9]\d*)[\s-]*k(?:im)?(?=\s|$)/gi;
+const needlePattern = (count: string) =>
+    new RegExp(String.raw`(?:^|[\s([/,;:_-])m?${count}[\s-]*k(?:im|mx|tn|cd)?(?=$|[\s)\]/,;:._-])`, 'i');
+const ANY_NEEDLE_COUNT = needlePattern(String.raw`\d+`);
+
 export const buildAssetSearchConditions = (value: unknown): AssetSearchCondition[] => {
     const tag = getAssetTagSearch(value);
     if (tag?.explicit) return [{ $or: [{ legacyTagNumber: tag.exact }] }];
 
+    const result: AssetSearchCondition[] = [];
     const tokens = tokenizeAssetSearch(value);
-    return tokens.flatMap((token) => {
+    const remaining = tokens.join(' ').replace(NEEDLE_PHRASE, (_, count: string) => {
+        const needle = needlePattern(count);
+        // Tên đã ghi rõ số kim thì không để loại nhập tự do mâu thuẫn ghi đè.
+        result.push({ $or: [{ name: needle }, { name: { $not: ANY_NEEDLE_COUNT }, type: needle }] });
+        return ' ';
+    });
+    for (const token of remaining.split(' ')) {
         const regex = buildSearchRegex(token);
-        if (!regex) return [];
+        if (!regex) continue;
 
         const conditions: AssetSearchCondition['$or'] = ASSET_SEARCH_FIELDS.map((field) => ({ [field]: regex }));
         if (tag && tokens.length === 1) conditions.push({ legacyTagNumber: tag.exact });
-        return [{ $or: conditions }];
-    });
+        result.push({ $or: conditions });
+    }
+    return result;
 };

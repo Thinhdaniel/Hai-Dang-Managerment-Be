@@ -651,16 +651,13 @@ export const runAssetAssistant = async (messages: AssistantMessage[]) => {
         resolveByName(brands, plan.filters.brandName ?? undefined) ||
         brands.find((b) => normalize(b.name) && qn.includes(normalize(b.name)));
 
-    // Gỡ tên nhãn/cơ sở khỏi từ khoá tìm (vd "1 kim hikari" -> "1 kim"), tránh tìm cụm liền mạch ra 0 kết quả.
+    // Gỡ nguyên cụm để "Cơ sở 1" không xóa số 1 trong "máy 1 kim".
     if (plan.filters.search) {
-        const drop = new Set(
-            [matchedBrand?.name, matchedPlant?.name].filter(Boolean).flatMap((n) => normalize(n as string).split(' '))
-        );
-        const cleaned = normalize(plan.filters.search)
-            .split(' ')
-            .filter((t) => t && !drop.has(t))
-            .join(' ');
-        plan.filters.search = cleaned || undefined;
+        let cleaned = ' ' + normalize(plan.filters.search) + ' ';
+        for (const name of [matchedPlant?.name, matchedBrand?.name]) {
+            if (name) cleaned = cleaned.replaceAll(' ' + normalize(name) + ' ', ' ');
+        }
+        plan.filters.search = cleaned.trim() || undefined;
     }
 
     // Soạn lệnh điều chuyển: phân giải máy + cơ sở đích, trả thẻ hành động cho FE mở form.
